@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="uz" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0f17" />
+  <title>GitMaster UZ — 0 dan Senior gacha interaktiv Git qo‘llanma</title>
+  <meta name="description" content="Git ni noldan senior darajagacha o‘rgatuvchi o‘zbek tilidagi interaktiv qo‘llanma platforma: 20 ta chuqur dars, real-time Git simulyatori, cheat sheet, xatolarni tuzatish va intervyu savollari." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css?v=2" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Mobile Overlay -->
+    <div class="sidebar-overlay" id="sidebarOverlay"></div>
+
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar" aria-label="Kurs navigatsiyasi">
+      <div class="sidebar-header">
+        <a href="#dashboard" class="brand" id="brandHome">
+          <div class="brand-logo" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <circle cx="6" cy="6" r="2.6" stroke="currentColor" stroke-width="2"/>
+              <circle cx="6" cy="18" r="2.6" stroke="currentColor" stroke-width="2"/>
+              <circle cx="18" cy="9" r="2.6" stroke="currentColor" stroke-width="2"/>
+              <path d="M6 8.6V15.4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              <path d="M6 12C6 12 10 12 13 10.5C14.8 9.6 15.4 9 15.4 9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">GitMaster <span class="brand-uz">UZ</span></span>
+            <span class="brand-sub">0 dan Senior gacha</span>
+          </div>
+        </a>
+        <button class="icon-btn sidebar-close" id="sidebarClose" aria-label="Menyuni yopish">✕</button>
+      </div>
+
+      <!-- Overall Progress Card -->
+      <div class="sidebar-progress">
+        <div class="progress-top">
+          <span class="progress-label">Umumiy natija</span>
+          <span class="progress-percent" id="sidebarProgressPct">0%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="sidebarProgressFill" style="width: 0%"></div>
+        </div>
+        <div class="progress-meta">
+          <span id="sidebarProgressCount">0 / 25 dars tugatildi</span>
+          <span class="level-badge-mini" id="sidebarRank">Boshlovchi</span>
+        </div>
+      </div>
+
+      <!-- Primary Tools Navigation -->
+      <nav class="sidebar-tools" aria-label="Asosiy bo‘limlar">
+        <button class="nav-tool-btn active" data-view="dashboard">
+          <span class="nav-icon">⌂</span>
+          <span>Bosh sahifa</span>
+        </button>
+        <button class="nav-tool-btn" data-view="playground">
+          <span class="nav-icon">⌘</span>
+          <span>Git Simulyator</span>
+          <span class="nav-pill hot">Live</span>
+        </button>
+        <button class="nav-tool-btn" data-view="rescue">
+          <span class="nav-icon">↺</span>
+          <span>Xatolarni tuzatish</span>
+        </button>
+        <button class="nav-tool-btn" data-view="cheatsheet">
+          <span class="nav-icon">☰</span>
+          <span>Cheat Sheet</span>
+        </button>
+        <button class="nav-tool-btn" data-view="interview">
+          <span class="nav-icon">★</span>
+          <span>Intervyu savollari</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-divider"></div>
+
+      <!-- Curriculum Navigation -->
+      <div class="sidebar-section-label">O‘quv dasturi (6 bosqich)</div>
+      <div class="sidebar-curriculum" id="sidebarCurriculum"></div>
+
+      <div class="sidebar-footer">
+        <button class="reset-progress-btn" id="resetProgressBtn" title="Barcha natijalarni tozalash">
+          Natijani nollash
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-wrapper">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu-btn" id="mobileMenuBtn" aria-label="Menyuni ochish">☰</button>
+          <div class="breadcrumb" id="breadcrumb">
+            <span class="crumb-root">GitMaster UZ</span>
+            <span class="crumb-sep">/</span>
+            <span class="crumb-current">Bosh sahifa</span>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <div class="lang-switch" id="langSwitch" role="group" aria-label="Language">
+            <button class="lang-btn active" data-lang="uz">UZ</button>
+            <button class="lang-btn" data-lang="ru">RU</button>
+            <button class="lang-btn" data-lang="en">EN</button>
+          </div>
+          <button class="search-trigger" id="searchTrigger" aria-label="Qidirish">
+            <span class="search-icon">⌕</span>
+            <span class="search-placeholder">Dars yoki buyruq qidirish...</span>
+            <kbd>Ctrl K</kbd>
+          </button>
+          <button class="icon-btn theme-toggle" id="themeToggle" aria-label="Mavzuni almashtirish" title="Qorong‘i / Yorug‘ rejim">
+            <span id="themeIcon">☀</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Dynamic Content Container -->
+      <main class="content" id="mainContent" tabindex="-1">
+        <!-- Rendered by app.js -->
+      </main>
+    </div>
+  </div>
+
+  <!-- Search Modal -->
+  <div class="modal-backdrop" id="searchModal" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-label="Qidiruv">
+      <div class="modal-search-box">
+        <span class="search-icon">⌕</span>
+        <input type="text" id="searchInput" placeholder="Dars nomi, Git buyrug‘i (masalan: rebase, stash, reflog)..." autocomplete="off" />
+        <button class="icon-btn" id="searchClose" aria-label="Yopish">ESC</button>
+      </div>
+      <div class="search-results" id="searchResults"></div>
+    </div>
+  </div>
+
+  <!-- Lightbox Modal for Diagrams -->
+  <div class="lightbox-backdrop" id="lightboxModal" hidden>
+    <button class="lightbox-close" id="lightboxClose" aria-label="Rasmni yopish">✕</button>
+    <div class="lightbox-inner">
+      <img id="lightboxImg" src="" alt="" />
+      <div class="lightbox-caption" id="lightboxCaption"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="i18n.js"></script>
+  <script src="data-curriculum.js"></script>
+  <script src="data-diagrams.js"></script>
+  <script src="data-extras.js"></script>
+  <script src="data-ru.js"></script>
+  <script src="data-en.js"></script>
+  <script src="git-sim.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
