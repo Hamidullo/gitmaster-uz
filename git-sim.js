@@ -347,26 +347,25 @@
             target = keys[0];
           }
 
-          if (this.branches[target]) {
+          // Saqlanmagan o‘zgarishlar yangi branchga birga o‘tadi; ustidan yozilib ketadigan bo‘lsa, o‘tish rad etiladi
+          if (Object.hasOwn(this.branches, target)) {
+            const { snapshot } = this.getCommit(this.branches[target]);
+            const dirty = this.findOverwritten(snapshot);
+            if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
+            this.moveTree(snapshot);
             this.head = target;
             this.detached = false;
-            const c = this.getCommit(this.branches[target]);
-            if (c) {
-              this.committedFiles = { ...c.snapshot };
-              this.files = { ...c.snapshot };
-            }
-            this.staged.clear();
             this.reflog.unshift({ head: this.branches[target], action: `checkout: moving to ${target}` });
             return { lines: [{ cls: 'term-ok', text: `Switched to branch '${target}'` }] };
           }
 
           const commitMatch = this.getCommit(target);
           if (commitMatch) {
+            const dirty = this.findOverwritten(commitMatch.snapshot);
+            if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
+            this.moveTree(commitMatch.snapshot);
             this.head = commitMatch.id;
             this.detached = true;
-            this.committedFiles = { ...commitMatch.snapshot };
-            this.files = { ...commitMatch.snapshot };
-            this.staged.clear();
             this.reflog.unshift({ head: commitMatch.id, action: `checkout: moving to ${target}` });
             return {
               lines: [

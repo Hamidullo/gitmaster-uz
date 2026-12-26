@@ -46,7 +46,6 @@ Haqiqiy Git'dan farqlari:
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
-- `git switch` saqlanmagan o'zgarishlarni ogohlantirmasdan o'chiradi.
 - `cherry-pick`, `bisect`, `push`, `pull` va `fetch` darslarda tushuntiriladi, lekin simulyatorda ishlamaydi.
 
 ## Loyiha tuzilishi
