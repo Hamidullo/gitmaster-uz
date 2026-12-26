@@ -2,6 +2,8 @@
 
 Git'ni 0 dan Senior darajagacha o'rgatadigan interaktiv sayt. Darslar o'zbek, rus va ingliz tillarida.
 
+**Sayt:** https://hamidullo.github.io/gitmaster-uz/
+
 ## Nimalar bor
 
 - **25 ta dars, 6 bosqich:** asoslardan Git ichki tuzilishi, CI/CD va real loyiha misoligacha. Har bir dars oxirida test savoli bor.
