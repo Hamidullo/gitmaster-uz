@@ -43,6 +43,7 @@
       this.stashes = [];
       this.stashCount = 0;
       this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
+      this.bisect = null; // { orig, bad, good, skip, expected, log } — git bisect davom etayotgan bo‘lsa
       this.reflog = [
         { head: rootId, action: 'commit (initial): chore: loyiha yaratildi' }
       ];
@@ -119,6 +120,7 @@
             { cls: 'term-muted', text: '  git reset --soft|--mixed|--hard <HEAD~n|hash|branch>' },
             { cls: 'term-muted', text: '  git revert [-m 1] <hash>   — commitni teskari qilish' },
             { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
+            { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
             { cls: 'term-muted', text: '  git tag <nom>              — tag qo‘yish' },
             { cls: 'term-muted', text: '  git log [--oneline]        — tarixni ko‘rish' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
@@ -179,6 +181,10 @@
           const conflicts = this.op ? [...this.op.conflicts] : [];
           const mods = this.getModifiedFiles().filter(m => !this.staged.has(m.file) && !conflicts.includes(m.file));
 
+          if (this.bisect) {
+            lines.push({ cls: 'term-warn', text: `You are currently bisecting, started from ${this.bisect.orig.detached ? '' : 'branch '}'${this.bisect.orig.head}'.` });
+            lines.push({ cls: 'term-muted', text: '  (tugatish: git bisect reset)' });
+          }
           if (this.op) {
             lines.push(conflicts.length
               ? { cls: 'term-warn', text: `You have unmerged paths (${this.op.type}).` }
@@ -309,8 +315,10 @@
             if (target === this.head && !this.detached) {
               return { lines: [{ cls: 'term-err', text: `error: Cannot delete branch '${target}' checked out.` }] };
             }
-            if (this.op && this.op.branch === target) {
-              return { lines: [{ cls: 'term-err', text: `error: Cannot delete branch '${target}': rebase davom etmoqda.` }] };
+            const usedBy = this.op && this.op.branch === target ? 'rebase'
+              : this.bisect && !this.bisect.orig.detached && this.bisect.orig.head === target ? 'bisect' : null;
+            if (usedBy) {
+              return { lines: [{ cls: 'term-err', text: `error: Cannot delete branch '${target}': ${usedBy} davom etmoqda.` }] };
             }
             delete this.branches[target];
             return { lines: [{ cls: 'term-warn', text: `Deleted branch ${target}.` }] };
@@ -629,6 +637,9 @@
           return { lines: this.runCherryPick() };
         }
 
+        case 'bisect':
+          return { lines: this.bisectCommand(args[1], args.slice(2)) };
+
         case 'tag': {
           const tagName = args[1];
           if (!tagName) {
@@ -889,6 +900,223 @@
       ];
     }
 
+    // ---------- git bisect ----------
+
+    bisectCommand(action, args) {
+      if (action === 'start') return this.bisectStart(args);
+      if (action === 'reset') return this.bisectReset(args[0]);
+      if (action === 'new') action = 'bad';
+      if (action === 'old') action = 'good';
+      if (!['good', 'bad', 'skip', 'next', 'log', 'run'].includes(action)) {
+        return [{ cls: 'term-err', text: 'usage: git bisect start|good|bad|skip|next|run|log|reset' }];
+      }
+      if (!this.bisect) return [{ cls: 'term-err', text: 'You need to start by "git bisect start"' }];
+      if (action === 'log') return this.bisect.log.map(text => ({ cls: text.startsWith('#') ? 'term-muted' : '', text }));
+      if (action === 'run') return this.bisectRun(args);
+      if (action === 'next') return this.bisectNext();
+      if (action === 'bad' && args.length > 1) {
+        return [{ cls: 'term-err', text: "fatal: 'git bisect bad' can take only one argument." }];
+      }
+      const revs = args.length ? args : ['HEAD'];
+      const commits = revs.map(r => this.resolveRev(r));
+      const unknown = commits.indexOf(null);
+      if (unknown !== -1) return [{ cls: 'term-err', text: `fatal: bad revision '${revs[unknown]}'` }];
+      return this.bisectMark(commits.map(c => [action, c]));
+    }
+
+    bisectStart(args) {
+      const revs = args.filter(a => !a.startsWith('-'));
+      const commits = revs.map(r => this.resolveRev(r));
+      const unknown = commits.indexOf(null);
+      if (unknown !== -1) {
+        return [{ cls: 'term-err', text: `fatal: '${revs[unknown]}' does not appear to be a valid revision` }];
+      }
+      const lines = [];
+      if (this.bisect) {
+        // Qayta start: avval boshlang‘ich branchga qaytiladi
+        lines.push(...this.bisectReset());
+        if (this.bisect) return lines;
+      }
+      this.bisect = {
+        orig: { head: this.head, detached: this.detached },
+        bad: null,
+        good: new Set(),
+        skip: new Set(),
+        expected: null, // bisect o‘zi tanlagan, javob kutilayotgan commit
+        log: ['git bisect start']
+      };
+      if (!commits.length) return [...lines, ...this.bisectNext()];
+      const marked = this.bisectMark(commits.map((c, i) => [i === 0 ? 'bad' : 'good', c]));
+      if (this.bisect.bad === null) this.bisect = null; // saqlanmagan fayl sabab boshlanmadi
+      return [...lines, ...marked];
+    }
+
+    // Belgilarni yozib, keyingi commitga o‘tadi. O‘tib bo‘lmasa, belgilar ham bekor qilinadi.
+    bisectMark(marks) {
+      const before = this.bisect;
+      this.bisect = { ...before, good: new Set(before.good), skip: new Set(before.skip), log: [...before.log] };
+      for (const [term, c] of marks) {
+        if (term === 'bad') this.bisect.bad = c.id;
+        else this.bisect[term].add(c.id);
+        this.bisect.log.push(`# ${term}: [${c.id}] ${c.message}`, `git bisect ${term} ${c.id}`);
+      }
+      return this.bisectNext(() => { this.bisect = before; });
+    }
+
+    bisectNext(onBlocked = () => {}) {
+      const { bad, good, skip, expected } = this.bisect;
+      if (!bad || !good.size) {
+        const waiting = !bad && !good.size ? "waiting for both 'good' and 'bad' commits"
+          : bad ? "waiting for 'good' commit(s), 'bad' commit known"
+          : `waiting for 'bad' commit, ${good.size} 'good' commit${good.size > 1 ? 's' : ''} known`;
+        return [{ cls: 'term-muted', text: `status: ${waiting}` }];
+      }
+      if (good.has(bad)) return [{ cls: 'term-err', text: `${bad} was both 'good' and 'bad'` }];
+
+      // "good" commit "bad" ning ajdodi bo‘lmasa, avval ularning umumiy ajdodi tekshiriladi
+      const known = new Set([...good].flatMap(id => [...this.ancestors(id)]));
+      const tested = new Set([...good].filter(id => this.isAncestor(id, bad)).flatMap(id => [...this.ancestors(id)]));
+      for (const id of good) {
+        const base = this.mergeBase(id, bad);
+        if (base === bad) {
+          return bad === expected
+            ? [
+              { cls: 'term-err', text: `The merge base ${bad} is 'bad'.` },
+              { cls: 'term-err', text: `This means the bug has been fixed between ${bad} and [${id}].` }
+            ]
+            : [
+              { cls: 'term-err', text: "Some 'good' revs are not ancestors of the 'bad' rev." },
+              { cls: 'term-err', text: 'git bisect cannot work properly in this case.' },
+              { cls: 'term-err', text: "Maybe you mistook 'good' and 'bad' revs?" }
+            ];
+        }
+        if (base !== id && !tested.has(base) && !skip.has(base)) {
+          return this.bisectCheckout(base, 'Bisecting: a merge base must be tested', onBlocked);
+        }
+      }
+
+      const candidates = [...this.ancestors(bad)].filter(id => !known.has(id));
+      const inRange = new Set(candidates);
+      const total = candidates.length;
+      if (total === 1) {
+        this.bisect.expected = null;
+        const commit = this.getCommit(bad);
+        this.bisect.log.push(`# first bad commit: [${bad}] ${commit.message}`);
+        return [
+          { cls: 'term-ok', text: `${bad} is the first bad commit` },
+          { cls: '', text: `    ${commit.message}` },
+          { cls: 'term-muted', text: 'Asl branchga qaytish: git bisect reset' }
+        ];
+      }
+
+      // Og‘irlik: shu commit "good" chiqsa, ro‘yxatdan nechta commit chiqib ketadi
+      const options = candidates
+        .filter(id => id !== bad && !skip.has(id))
+        .map(id => ({ id, weight: [...this.ancestors(id)].filter(a => inRange.has(a)).length }))
+        .sort((a, b) => a.weight - b.weight);
+      if (!options.length) {
+        this.bisect.expected = null;
+        return [
+          { cls: 'term-warn', text: "There are only 'skip'ped commits left to test." },
+          { cls: 'term-warn', text: "The first 'bad' commit could be any of:" },
+          ...candidates.map(id => ({ cls: 'term-warn', text: `    ${id} ${this.getCommit(id).message}` })),
+          { cls: 'term-warn', text: 'We cannot bisect more!' }
+        ];
+      }
+      const score = o => Math.min(o.weight, total - o.weight);
+      const best = options.find(o => o.weight > 1 && Math.abs(2 * o.weight - total) <= 1)
+        || options.reduce((a, b) => (score(b) > score(a) ? b : a));
+      const left = total - best.weight - 1;
+      const log2 = Math.floor(Math.log2(total));
+      const steps = 2 ** log2 < 3 * (total - 2 ** log2) ? log2 : log2 - 1;
+      const title = `Bisecting: ${left} revision${left === 1 ? '' : 's'} left to test after this (roughly ${steps} step${steps === 1 ? '' : 's'})`;
+      return this.bisectCheckout(best.id, title, onBlocked);
+    }
+
+    bisectCheckout(id, title, onBlocked) {
+      const commit = this.getCommit(id);
+      const dirty = this.findOverwritten(commit.snapshot);
+      if (dirty.length) {
+        onBlocked();
+        return this.overwriteError('checkout', dirty);
+      }
+      this.bisect.expected = id;
+      if (!this.detached || this.head !== id) {
+        this.moveTree(commit.snapshot);
+        this.head = id;
+        this.detached = true;
+        this.reflog.unshift({ head: id, action: `checkout: moving to ${id}` });
+      }
+      return [
+        { cls: 'term-warn', text: title },
+        { cls: '', text: `[${id}] ${commit.message}` }
+      ];
+    }
+
+    bisectReset(rev) {
+      if (!this.bisect) return [{ cls: 'term-muted', text: 'We are not bisecting.' }];
+      const target = rev || this.bisect.orig.head;
+      const isBranch = Object.hasOwn(this.branches, target);
+      const commit = this.resolveRev(target);
+      if (!commit) return [{ cls: 'term-err', text: `fatal: '${target}' is not a valid commit` }];
+      const dirty = this.findOverwritten(commit.snapshot);
+      if (dirty.length) return this.overwriteError('checkout', dirty);
+      this.moveTree(commit.snapshot);
+      this.head = isBranch ? target : commit.id;
+      this.detached = !isBranch;
+      this.bisect = null;
+      this.reflog.unshift({ head: commit.id, action: `checkout: moving to ${target}` });
+      return [{ cls: 'term-ok', text: isBranch ? `Switched to branch '${target}'` : `HEAD is now at ${commit.id} ${commit.message}` }];
+    }
+
+    // Simulyatorda haqiqiy test yo‘q: shart fayllar bo‘yicha yoziladi. true = good (exit 0)
+    parseBisectTest(tokens) {
+      if (tokens[0] === 'sh' && tokens[1] === '-c' && tokens.length === 3) {
+        const inner = this.tokenize(tokens[2]);
+        const negate = inner[0] === '!';
+        const check = this.parseBisectTest(negate ? inner.slice(1) : inner);
+        return check && (negate ? () => !check() : check);
+      }
+      if (tokens[0] === 'test') {
+        const negate = tokens[1] === '!';
+        const [flag, file, extra] = tokens.slice(negate ? 2 : 1);
+        if (!['-f', '-e'].includes(flag) || !file || extra !== undefined) return null;
+        return () => (file in this.files) !== negate;
+      }
+      if (tokens[0] === 'grep') {
+        const [text, file, extra] = tokens.slice(1).filter(t => t !== '-q');
+        if (!text || text.startsWith('-') || !file || extra !== undefined) return null;
+        return () => String(this.files[file] ?? '').includes(text);
+      }
+      return null;
+    }
+
+    bisectRun(tokens) {
+      const command = tokens.map(t => (/\s/.test(t) ? `"${t}"` : t)).join(' ');
+      const check = this.parseBisectTest(tokens);
+      if (!check) {
+        return [
+          { cls: 'term-err', text: command ? `Simulyatorda "${command}" testini ishga tushirib bo‘lmaydi.` : 'bisect run failed: no command provided.' },
+          { cls: 'term-muted', text: 'Fayl bo‘yicha shart yozing: git bisect run test ! -f bug.js' },
+          { cls: 'term-muted', text: 'yoki: git bisect run grep -q "matn" app.js' }
+        ];
+      }
+      if (!this.bisect.bad || !this.bisect.good.size) {
+        return [{ cls: 'term-err', text: 'bisect run failed: avval good va bad commitlarni belgilang.' }];
+      }
+      // Tekshiriladigan commitga o‘tilmagan bo‘lsa (natija chiqqan yoki HEAD surilgan), avval o‘shani aniqlaydi
+      const lines = [];
+      if (this.bisect.expected !== this.getHeadCommitId()) lines.push(...this.bisectNext());
+      while (this.bisect.expected && this.bisect.expected === this.getHeadCommitId()) {
+        const id = this.getHeadCommitId();
+        const term = check() ? 'good' : 'bad';
+        lines.push({ cls: 'term-muted', text: `running ${command} → ${term}` });
+        lines.push(...this.bisectMark([[term, this.getCommit(id)]]));
+        if (this.bisect.expected === id) break; // keyingi commitga o‘tib bo‘lmadi
+      }
+      return lines;
+    }
+
     stagedLeftoverError() {
       return [
         { cls: 'term-err', text: 'error: you have staged changes in your working tree.' },
@@ -901,6 +1129,7 @@
       const finishing = args.includes('--continue') || args.includes('--abort');
       const blocked =
         ['switch', 'checkout'].includes(sub) ||
+        (sub === 'bisect' && args[1] !== 'log') ||
         (['merge', 'rebase', 'revert', 'cherry-pick'].includes(sub) && !finishing) ||
         (sub === 'stash' && args[1] !== 'list') ||
         (sub === 'reset' && this.op.type === 'rebase');
