@@ -42,7 +42,7 @@
       this.staged = new Set();
       this.stashes = [];
       this.stashCount = 0;
-      this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase', conflicts, ... }
+      this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
       this.reflog = [
         { head: rootId, action: 'commit (initial): chore: loyiha yaratildi' }
       ];
@@ -113,11 +113,12 @@
             { cls: 'term-muted', text: '  git switch [-c] <branch>   — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git checkout [-b] <branch> — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
-            { cls: 'term-muted', text: '  git merge|rebase|revert --continue|--abort — conflictdan keyin davom / bekor' },
+            { cls: 'term-muted', text: '  git merge|rebase|revert|cherry-pick --continue|--abort — conflictdan keyin davom / bekor' },
             { cls: 'term-muted', text: '  git rebase <branch>        — branchga rebase qilish' },
             { cls: 'term-muted', text: '  git stash [pop|list]       — vaqtincha saqlash' },
             { cls: 'term-muted', text: '  git reset --soft|--mixed|--hard <HEAD~n|hash|branch>' },
             { cls: 'term-muted', text: '  git revert [-m 1] <hash>   — commitni teskari qilish' },
+            { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
             { cls: 'term-muted', text: '  git tag <nom>              — tag qo‘yish' },
             { cls: 'term-muted', text: '  git log [--oneline]        — tarixni ko‘rish' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
@@ -585,6 +586,49 @@
           return { lines: [{ cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` }] };
         }
 
+        case 'cherry-pick': {
+          if (args.includes('--abort')) return { lines: this.abortOp('cherry-pick') };
+          if (args.includes('--continue')) return { lines: this.continueOp('cherry-pick') };
+          const mIdx = args.indexOf('-m');
+          const mainline = mIdx !== -1 ? Number(args[mIdx + 1]) : null;
+          const revs = args.filter((a, i) => i > 0 && !a.startsWith('-') && (mIdx === -1 || i !== mIdx + 1));
+          if (!revs.length) return { lines: [{ cls: 'term-err', text: 'Commitni kiriting: git cherry-pick <hash>' }] };
+
+          const picks = [];
+          for (const rev of revs) {
+            const range = this.resolveRange(rev);
+            if (!range) return { lines: [{ cls: 'term-err', text: `fatal: bad revision '${rev}'` }] };
+            picks.push(...range);
+          }
+          for (const c of picks) {
+            const isMerge = c.parents.length > 1;
+            if (isMerge && mainline === null) {
+              return { lines: [{ cls: 'term-err', text: `error: commit ${c.id} is a merge but no -m option was given.` }] };
+            }
+            if (mainline !== null && (!isMerge || !c.parents[mainline - 1])) {
+              return { lines: [{ cls: 'term-err', text: `error: commit ${c.id} does not have parent ${args[mIdx + 1] || ''}` }] };
+            }
+          }
+          if (!picks.length) return { lines: [{ cls: 'term-err', text: 'error: empty commit set passed' }] };
+
+          const noCommit = args.includes('-n') || args.includes('--no-commit');
+          if (this.staged.size && !noCommit) return { lines: this.overwriteError('cherry-pick', [...this.staged]) };
+          this.op = {
+            type: 'cherry-pick',
+            todo: picks,
+            mainline: mainline || 1,
+            noCommit,
+            addOrigin: args.includes('-x'),
+            origHead: this.getHeadCommitId(),
+            origStaged: [...this.staged].map(f => [f, this.files[f]]),
+            written: new Map(), // pick o‘zi yozgan fayllar va ularning mazmuni
+            conflicted: new Set(),
+            message: null,
+            conflicts: new Set()
+          };
+          return { lines: this.runCherryPick() };
+        }
+
         case 'tag': {
           const tagName = args[1];
           if (!tagName) {
@@ -678,7 +722,30 @@
       return commit;
     }
 
+    // "A..B" -> A dan keyingi B gacha commitlar (eskisidan yangisiga), oddiy rev -> bitta commit
+    resolveRange(rev) {
+      if (!rev.includes('..')) {
+        const commit = this.resolveRev(rev);
+        return commit && [commit];
+      }
+      const [from, to] = rev.split('..').map(r => this.resolveRev(r || 'HEAD'));
+      if (!from || !to) return null;
+      const skip = this.ancestors(from.id);
+      const wanted = this.ancestors(to.id);
+      return this.commits.filter(c => wanted.has(c.id) && !skip.has(c.id));
+    }
+
     // ---------- Snapshotlar va ishchi papka ----------
+
+    // HEAD + stage qilingan o‘zgarishlar: "git commit" yozadigan holat
+    stagedSnapshot() {
+      const snapshot = { ...this.committedFiles };
+      this.staged.forEach(f => {
+        if (f in this.files) snapshot[f] = this.files[f];
+        else delete snapshot[f];
+      });
+      return snapshot;
+    }
 
     changedFiles(a, b) {
       return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(f => a[f] !== b[f]);
@@ -770,11 +837,7 @@
     }
 
     commitStaged(message) {
-      const snapshot = { ...this.committedFiles };
-      this.staged.forEach(f => {
-        if (f in this.files) snapshot[f] = this.files[f];
-        else delete snapshot[f];
-      });
+      const snapshot = this.stagedSnapshot();
       const type = this.op && this.op.type;
       const parents = type === 'merge' ? this.op.parents : [this.getHeadCommitId()];
       // Ishchi papka commitdan keyin o‘zgarmaydi
@@ -784,7 +847,8 @@
       this.files = files;
       this.staged.clear();
       if (type === 'merge' || type === 'revert') this.op = null;
-      if (type === 'rebase') this.op.message = null;
+      if (type === 'rebase' || type === 'cherry-pick') this.op.message = null;
+      if (type === 'cherry-pick' && !this.op.todo.length) this.op = null;
       this.reflog.unshift({ head: id, action: `commit${type ? ` (${type})` : ''}: ${message}` });
       return { cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` };
     }
@@ -825,12 +889,19 @@
       ];
     }
 
+    stagedLeftoverError() {
+      return [
+        { cls: 'term-err', text: 'error: you have staged changes in your working tree.' },
+        { cls: 'term-muted', text: 'Avval commit qiling: git commit -m "xabar"' }
+      ];
+    }
+
     checkPausedOp(sub, args) {
       if (!this.op) return null;
       const finishing = args.includes('--continue') || args.includes('--abort');
       const blocked =
         ['switch', 'checkout'].includes(sub) ||
-        (['merge', 'rebase', 'revert'].includes(sub) && !finishing) ||
+        (['merge', 'rebase', 'revert', 'cherry-pick'].includes(sub) && !finishing) ||
         (sub === 'stash' && args[1] !== 'list') ||
         (sub === 'reset' && this.op.type === 'rebase');
       if (!blocked) return null;
@@ -845,6 +916,8 @@
         return [{ cls: 'term-err', text: `fatal: There is no ${type} in progress.` }];
       }
       const op = this.op;
+      const filesBefore = { ...this.files };
+      const stagedBefore = new Set(this.staged);
       if (type === 'rebase') {
         const { snapshot } = this.getCommit(op.origHead);
         const untracked = this.untrackedFiles();
@@ -856,14 +929,35 @@
         this.committedFiles = { ...snapshot };
         this.reflog.unshift({ head: op.origHead, action: `rebase (abort): returning to ${op.branch || op.origHead}` });
       } else {
-        // Faqat merge/revert tegingan fayllar qaytariladi, qolganlari saqlanadi
-        for (const f of new Set([...this.staged, ...op.conflicts])) {
+        // Faqat shu amal tegingan fayllar qaytariladi, qolganlari saqlanadi
+        const touched = new Set([...this.staged, ...op.conflicts]);
+        const orig = type === 'cherry-pick' ? this.getCommit(op.origHead) : null;
+        if (orig) {
+          const lost = this.findOverwritten(orig.snapshot).filter(f => !touched.has(f));
+          if (lost.length) return this.overwriteError('cherry-pick --abort', lost);
+        }
+        for (const f of touched) {
           if (f in this.committedFiles) this.files[f] = this.committedFiles[f];
           else delete this.files[f];
+        }
+        // Ketma-ketlikda allaqachon ko‘chirilgan commitlar ham bekor qilinadi
+        if (orig && orig.id !== this.getHeadCommitId()) {
+          this.moveTree(orig.snapshot);
+          this.moveHead(orig.id);
+          this.reflog.unshift({ head: orig.id, action: `reset: moving to ${orig.id}` });
         }
       }
       this.staged.clear();
       this.op = null;
+      // Amaldan oldin stage qilingan fayllar qaytariladi; pauza paytida foydalanuvchi tahrirlagani saqlanadi
+      (op.origStaged || []).forEach(([f, content]) => {
+        const expected = op.written.has(f) ? op.written.get(f) : content;
+        const edited = !op.conflicted.has(f) && filesBefore[f] !== expected;
+        const result = edited ? filesBefore[f] : content;
+        if (result === undefined) delete this.files[f];
+        else this.files[f] = result;
+        if (!edited || stagedBefore.has(f)) this.staged.add(f);
+      });
       return [{ cls: 'term-warn', text: `${type} bekor qilindi, holat avvalgidek.` }];
     }
 
@@ -872,15 +966,22 @@
         return [{ cls: 'term-err', text: `fatal: There is no ${type} in progress.` }];
       }
       if (this.op.conflicts.size) return this.unmergedError();
+      if (type === 'cherry-pick') {
+        if (this.op.noCommit) {
+          const lines = this.runCherryPick();
+          if (!this.op) lines.push({ cls: 'term-muted', text: 'Tayyor: git commit -m "xabar"' });
+          return lines;
+        }
+        if (this.staged.size && !this.op.message) return this.stagedLeftoverError();
+        const lines = [];
+        if (this.staged.size) lines.push(this.commitStaged(this.op.message));
+        else if (this.op.message) lines.push({ cls: 'term-muted', text: 'O‘zgarish qolmadi, commit tashlab ketildi.' });
+        return this.op ? [...lines, ...this.runCherryPick()] : lines;
+      }
       if (type === 'rebase') {
         const unstaged = this.getModifiedFiles().filter(m => m.status === 'modified' && !this.staged.has(m.file));
         if (unstaged.length) return this.overwriteError('rebase', unstaged.map(m => m.file));
-        if (this.staged.size && !this.op.message) {
-          return [
-            { cls: 'term-err', text: 'error: you have staged changes in your working tree.' },
-            { cls: 'term-muted', text: 'Avval commit qiling: git commit -m "xabar"' }
-          ];
-        }
+        if (this.staged.size && !this.op.message) return this.stagedLeftoverError();
         const lines = this.staged.size ? [this.commitStaged(this.op.message)] : [];
         return [...lines, ...this.replayRebase()];
       }
@@ -889,6 +990,52 @@
         return [{ cls: 'term-muted', text: 'nothing to commit: revert yakunlandi, o‘zgarish yo‘q.' }];
       }
       return [this.commitStaged(this.op.message)];
+    }
+
+    // Tanlangan commitlarning o‘zgarishini joriy branchga birma-bir qo‘llaydi
+    runCherryPick() {
+      const op = this.op;
+      const lines = [];
+      while (op.todo.length) {
+        const c = op.todo[0];
+        const parent = this.getParent(c, op.mainline);
+        const ours = this.stagedSnapshot();
+        const res = this.mergeSnapshots(parent ? parent.snapshot : {}, ours, c.snapshot, `${c.id} (${c.message})`);
+        const changed = this.changedFiles(ours, res.snapshot);
+        const dirty = changed.filter(f => {
+          if (!(f in this.files) || this.files[f] === ours[f]) return false;
+          return f in ours || this.files[f] !== res.snapshot[f];
+        });
+        op.message = null;
+        if (dirty.length) {
+          if (!op.started) this.op = null; // hali hech narsa qo‘llanmagan
+          return [...lines, ...this.overwriteError('cherry-pick', dirty)];
+        }
+        op.started = true;
+        changed.forEach(f => op.written.set(f, res.snapshot[f]));
+        res.conflicts.forEach(({ file }) => op.conflicted.add(file));
+        op.todo.shift();
+        if (!op.noCommit) op.message = op.addOrigin ? `${c.message} (cherry picked from commit ${c.id})` : c.message;
+        if (res.conflicts.length) return [...lines, ...this.pauseOnConflict(res)];
+
+        if (!changed.length) {
+          lines.push({ cls: 'term-muted', text: `${c.id}: bu o‘zgarish allaqachon bor, tashlab ketildi.` });
+        } else if (op.noCommit) {
+          changed.forEach(f => {
+            if (f in res.snapshot) this.files[f] = res.snapshot[f];
+            else delete this.files[f];
+            if (this.files[f] === this.committedFiles[f]) this.staged.delete(f);
+            else this.staged.add(f);
+          });
+          lines.push({ cls: 'term-ok', text: `Staged (${c.id}): ${changed.join(', ')}` });
+        } else {
+          const id = this.addCommit(op.message, [this.getHeadCommitId()], res.snapshot);
+          this.reflog.unshift({ head: id, action: `cherry-pick: ${c.message}` });
+          lines.push({ cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${op.message}` });
+        }
+      }
+      this.op = null;
+      return lines;
     }
 
     // Navbatdagi commitlarni yangi asosga birma-bir ko‘chiradi

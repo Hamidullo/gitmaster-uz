@@ -35,18 +35,18 @@ Qo'llab-quvvatlanadigan buyruqlar:
 |---|---|
 | Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `clear`, `help` |
 | Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `commit` |
-| Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase` |
+| Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
 | Bekor qilish | `git reset`, `revert`, `stash` |
 | Tarix | `git log`, `reflog`, `tag` |
 
-`merge`, `rebase` va `revert` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
+`merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
 
 Haqiqiy Git'dan farqlari:
 
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
-- `cherry-pick`, `bisect`, `push`, `pull` va `fetch` darslarda tushuntiriladi, lekin simulyatorda ishlamaydi.
+- `bisect`, `push`, `pull` va `fetch` darslarda tushuntiriladi, lekin simulyatorda ishlamaydi.
 
 ## Loyiha tuzilishi
 
