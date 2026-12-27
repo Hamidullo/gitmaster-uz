@@ -28,11 +28,21 @@
   // Bitta repozitoriyning worktreelari shu obyektlarga birgalikda (reference orqali) ega.
   // Shuning uchun ular faqat joyida o‘zgartiriladi: reset() va clone dan boshqa joyda yangisi tayinlanmaydi
   const SHARED_FIELDS = [
-    'branches', 'branchColors', 'tags', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees', 'submodules'
+    'branches', 'branchColors', 'tags', 'annotated', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees', 'submodules'
   ];
   const REPO_FIELDS = [...WORKTREE_FIELDS, ...SHARED_FIELDS];
 
   const now = () => new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' });
+
+  // Annotated tag: tags da commit id, annotated da uning yozuvi (tag obyekti) turadi. Ikkalasi faqat shu yerdan
+  // birga yoziladi (repozitoriy va serverlarda), ajralib qolmasligi uchun. id yo‘q — tag o‘chiriladi
+  let tagOrder = 0; // tagger sanasi o‘rnida: kattasi yangiroq
+  const setTag = (repo, name, id, note) => {
+    if (id) repo.tags[name] = id;
+    else delete repo.tags[name];
+    if (id && note) repo.annotated.set(name, note);
+    else repo.annotated.delete(name);
+  };
 
   const EMAILS = { Siz: 'siz@loyiha.uz', Hamkasb: 'hamkasb@loyiha.uz' };
 
@@ -266,6 +276,7 @@
       this.branches = { main: rootId };
       this.branchColors = { main: BRANCH_COLORS[0] };
       this.tags = {};
+      this.annotated = new Map(); // annotated taglar: nom -> { name, message, order, after }
       this.files = { 'README.md': '# Loyiha\nGitMaster UZ simulyatori' };
       this.committedFiles = { 'README.md': '# Loyiha\nGitMaster UZ simulyatori' };
       this.staged = new Set();
@@ -296,7 +307,7 @@
       // Serverlar barcha papkalar uchun umumiy. Undagi yangi commitlar fetch qilinmaguncha this.commits ga tushmaydi
       this.remotes = { origin: 'github.com:loyiha/app' };
       this.servers = new Map([
-        [this.serverKey(this.remotes.origin), { head: 'main', branches: { main: rootId }, tags: {}, commits: [...this.commits] }]
+        [this.serverKey(this.remotes.origin), { head: 'main', branches: { main: rootId }, tags: {}, annotated: new Map(), commits: [...this.commits] }]
       ]);
       this.tracking = { 'origin/main': rootId };
       this.trackingLog = { 'origin/main': [rootId] }; // tracking ref turgan joylar (pull --rebase uchun)
@@ -402,6 +413,8 @@
             { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
             { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
             { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
+            { cls: 'term-muted', text: '  git describe [--tags|--all] [--long] [--dirty] [--always] [rev] — eng yaqin tag bo‘yicha nom' },
+            { cls: 'term-muted', text: '  git describe --contains <rev> — commit qaysi tag (versiya) ichiga kirgan' },
             { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
             { cls: 'term-muted', text: '  git clone [-b branch] [-o remote] <url> [papka] — serverdan yangi nusxa olish' },
             { cls: 'term-muted', text: '  git clone --recurse-submodules <url> — submodulelari bilan birga clone qilish' },
@@ -1088,6 +1101,9 @@
         case 'bisect':
           return { lines: this.bisectCommand(args[1], args.slice(2)) };
 
+        case 'describe':
+          return { lines: this.describeCommand(args.slice(1)) };
+
         case 'tag': {
           return { lines: this.tagCommand(args.slice(1)) };
         }
@@ -1453,7 +1469,7 @@
         return names.map(name => {
           if (!Object.hasOwn(this.tags, name)) return { cls: 'term-err', text: `error: tag '${name}' not found.` };
           const id = this.tags[name];
-          delete this.tags[name];
+          setTag(this, name, null);
           return { cls: 'term-warn', text: `Deleted tag '${name}' (was ${id})` };
         });
       }
@@ -1476,7 +1492,11 @@
       if (Object.hasOwn(this.tags, name) && !has('-f', '--force')) {
         return [{ cls: 'term-err', text: `fatal: tag '${name}' already exists` }];
       }
-      this.tags[name] = target.id;
+      // Xabarsiz tag annotated tagdan olinsa, o‘sha tag obyektining o‘ziga ko‘rsatadi
+      const note = has('-a', '--annotate', '-m')
+        ? { name, message: args[mIdx + 1], order: ++tagOrder, after: this.commits[this.commits.length - 1].id }
+        : !Object.hasOwn(this.branches, rev) && Object.hasOwn(this.tags, rev) ? this.annotated.get(rev) : undefined;
+      setTag(this, name, target.id, note);
       return [{ cls: 'term-ok', text: `Tag yaratildi: ${name} → ${target.id}` }];
     }
 
@@ -2032,7 +2052,7 @@
     serverAt(url) {
       const key = this.serverKey(url);
       if (key === null) return null;
-      if (!this.servers.has(key)) this.servers.set(key, { head: null, branches: {}, tags: {}, commits: [] });
+      if (!this.servers.has(key)) this.servers.set(key, { head: null, branches: {}, tags: {}, annotated: new Map(), commits: [] });
       return this.servers.get(key);
     }
 
@@ -2310,6 +2330,7 @@
           branches: isBranch ? { [name]: headId } : {},
           branchColors: { [server.head]: BRANCH_COLORS[0] },
           tags: { ...server.tags },
+          annotated: new Map(server.annotated),
           files: { ...snapshot },
           committedFiles: { ...snapshot },
           staged: new Set(),
@@ -2354,7 +2375,7 @@
       const page = add('feat: index.html qo‘shildi', root, { 'index.html': `<h1>${name}</h1>` }, 'main');
       const style = add('feat: style.css qo‘shildi', page, { 'style.css': 'h1 { color: teal; }' }, 'main');
       const contact = add('feat: aloqa.html qo‘shildi', page, { 'aloqa.html': '<h1>Aloqa</h1>' }, 'feat/aloqa');
-      return { head: 'main', branches: { main: style.id, 'feat/aloqa': contact.id }, tags: {}, commits };
+      return { head: 'main', branches: { main: style.id, 'feat/aloqa': contact.id }, tags: {}, annotated: new Map(), commits };
     }
 
     // Papkalar yonma-yon turadi: "blog", "blog/", "./blog", "../blog" va "~/blog" — bitta papka
@@ -3114,22 +3135,276 @@
       ];
     }
 
-    // git describe: tag, bo‘lmasa branch nomi yoki undan keyingi commitlar soni
+    // ---------- git describe ----------
+
+    // --match/--exclude namunasi (git wildmatch, bayroqsiz: * va ? "/" ni ham qamraydi)
+    refGlob(pattern) {
+      const source = pattern.replace(/\\([^])|\[([!^]?)(\]?(?:\\[^]|[^\]])*)\]|(\*)|(\?)|([^])/g, (all, escaped, negate, set, star, one, char) => {
+        if (set !== undefined) return `[${negate ? '^' : ''}${set.replace(/\\([^])|([[\]^])/g, (_, e, special) => (special || !/\w/.test(e) ? '\\' : '') + (special ?? e))}]`;
+        if (star) return '[^]*';
+        if (one) return '[^]';
+        const literal = escaped ?? char;
+        // yopilmagan "[" yoki oxiridagi "\" hech narsaga mos kelmaydi
+        return char === '[' || char === '\\' ? '(?!)' : literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      });
+      try { return new RegExp(`^(?:${source})$`); } catch { return /(?!)/; }
+    }
+
+    // describe ko‘radigan reflar, "refs/" dan keyingi nomi bo‘yicha tartiblangan. note — annotated tag ma’lumoti
+    describeRefs({ all, match = [], exclude = [] }) {
+      const list = (refs, prefix) => Object.keys(refs).map(short => ({ name: prefix + short, short, id: refs[short] }));
+      const refs = list(this.tags, 'tags/').map(ref => ({ ...ref, note: this.annotated.get(ref.short) }));
+      if (all) {
+        const head = Object.hasOwn(this.remotes, 'origin') && `origin/${this.serverOf('origin')?.head}`;
+        const remoteHead = head && Object.hasOwn(this.tracking, head) ? { 'origin/HEAD': this.tracking[head] } : {};
+        refs.push(...list(this.branches, 'heads/'), ...list({ ...this.tracking, ...remoteHead }, 'remotes/'));
+      }
+      const [wanted, unwanted] = [match, exclude].map(patterns => patterns.map(p => this.refGlob(p)));
+      return refs
+        .filter(({ short }) => !unwanted.some(re => re.test(short)) && (!wanted.length || wanted.some(re => re.test(short))))
+        .sort((a, b) => (a.name < b.name ? -1 : 1));
+    }
+
+    // Har bir commit uchun bitta nom: annotated (yangisi) > lightweight > branch, teng bo‘lsa ref nomi bo‘yicha birinchisi
+    describeNames(refs) {
+      const names = new Map();
+      for (const ref of refs) {
+        const prio = ref.note ? 2 : ref.name.startsWith('tags/') ? 1 : 0;
+        const old = names.get(ref.id);
+        if (!old || old.prio < prio || (prio === 2 && old.note.order < ref.note.order)) names.set(ref.id, { ...ref, prio });
+      }
+      return names;
+    }
+
+    // git describe.c dagi qidiruv: commitlar yangisidan eskisiga ko‘riladi (this.commits dagi o‘rni — sana o‘rnida).
+    // Natija: { name, depth } yoki { unannotated } (mos nom topilmadi)
+    nearestName(target, names, { tags, all, firstParent }) {
+      const SEEN = 1;
+      const start = this.commits.findIndex(c => c.id === target.id);
+      const flags = new Map([[target.id, SEEN]]);
+      const pending = new Set([target.id]);
+      const found = [];
+      let annotated = 0, unannotated = 0, seen = 0, i = start;
+      for (; i >= 0; i--) {
+        const commit = this.commits[i];
+        if (!pending.has(commit.id)) continue;
+        seen++;
+        if (found.length === 10 || found.length === names.size) break;
+        pending.delete(commit.id);
+        const name = names.get(commit.id);
+        if (name && !tags && !all && name.prio < 2) unannotated++;
+        else if (name) {
+          const within = 1 << (found.length + 1);
+          found.push({ name, depth: seen - 1, within });
+          flags.set(commit.id, flags.get(commit.id) | within);
+          if (name.prio === 2) annotated++;
+        }
+        const own = flags.get(commit.id);
+        for (const tag of found) if (!(own & tag.within)) tag.depth++;
+        if (annotated && !pending.size) {
+          const least = Math.min(...found.map(t => t.depth));
+          const best = found.filter(t => t.depth === least).reduce((bits, t) => bits | t.within, 0);
+          if ((own & best) === best) break;
+        }
+        for (const parent of firstParent ? commit.parents.slice(0, 1) : commit.parents) {
+          if (!flags.has(parent)) pending.add(parent);
+          flags.set(parent, (flags.get(parent) || 0) | own);
+        }
+      }
+      if (!found.length) return { unannotated };
+      // sort barqaror: chuqurligi teng bo‘lsa, avval uchragan (yangiroq commitdagi) tag qoladi
+      const best = found.sort((a, b) => a.depth - b.depth)[0];
+      // Qidiruv erta to‘xtagan bo‘lsa, tanlangan tagning chuqurligi oxirigacha sanaladi
+      const unflagged = new Set([...pending].filter(id => !(flags.get(id) & best.within)));
+      for (; i >= 0 && pending.size; i--) {
+        const commit = this.commits[i];
+        if (!pending.delete(commit.id)) continue;
+        const own = flags.get(commit.id);
+        if (own & best.within) {
+          if (!unflagged.size) break;
+        } else {
+          unflagged.delete(commit.id);
+          best.depth++;
+        }
+        for (const parent of commit.parents) {
+          const known = flags.has(parent);
+          const before = flags.get(parent) & best.within;
+          if (!known) pending.add(parent);
+          flags.set(parent, flags.get(parent) | own);
+          const after = flags.get(parent) & best.within;
+          if (!known && !after) unflagged.add(parent);
+          if (known && !before && after) unflagged.delete(parent);
+        }
+      }
+      return { name: best.name, depth: best.depth };
+    }
+
+    // Bitta commit uchun describe. Natija: { text, depth, misnamed } yoki { error } (git xabari qatorlari)
+    describeOne(commit, names, opts) {
+      const { tags, all, long, abbrev = 7, always, exact } = opts;
+      const id = commit.id;
+      const shortId = id.slice(0, abbrev || id.length);
+      let name = names.get(id);
+      let depth = 0;
+      if (!name || !(tags || all || name.prio === 2)) {
+        if (exact) return { error: [`fatal: no tag exactly matches '${id}'`] };
+        const near = this.nearestName(commit, names, opts);
+        if (!near.name) {
+          if (always) return { text: shortId, depth };
+          return {
+            unannotated: near.unannotated,
+            error: near.unannotated
+              ? [`fatal: No annotated tags can describe '${id}'.`, 'However, there were unannotated tags: try --tags.']
+              : [`fatal: No tags can describe '${id}'.`, 'Try --always, or create some tags.']
+          };
+        }
+        ({ name, depth } = near);
+      }
+      // Annotated tag o‘z ichida yozilgan nomi bilan chiqadi (boshqa ref nomiga surilgan bo‘lsa ham)
+      const path = all ? name.name : name.short;
+      const shown = name.note ? `${all ? 'tags/' : ''}${name.note.name}` : path;
+      const misnamed = shown !== path ? { ref: path, tag: name.note.name } : null;
+      const suffix = misnamed || (depth ? abbrev !== 0 : long);
+      return { text: suffix ? `${shown}-${depth}-g${shortId}` : shown, depth, misnamed, name: shown, shortId };
+    }
+
+    // git name-rev (describe --contains): commitni o‘z ichiga olgan ref va undan unga boradigan yo‘l (v1~1^2)
+    containingNames(refs, all) {
+      const position = new Map(this.commits.map((c, i) => [c.id, i]));
+      const tips = refs.map(ref => ({
+        id: ref.id,
+        tip: ref.name.replace(all ? /^heads\// : /^tags\//, ''),
+        deref: Boolean(ref.note),
+        fromTag: ref.name.startsWith('tags/'),
+        // tag sanasi: yaratilgan paytdagi eng yangi commitdan keyin
+        date: ref.note ? (position.get(ref.note.after) ?? position.get(ref.id)) + 0.5 + ref.note.order * 1e-9 : position.get(ref.id)
+      })).sort((a, b) => b.fromTag - a.fromTag || a.date - b.date);
+      const MERGE = 65535;
+      const names = new Map();
+      const update = (id, date, generation, distance, fromTag) => {
+        const old = names.get(id);
+        const cost = (dist, gen) => dist + (gen > 0 ? MERGE : 0);
+        if (old) {
+          const before = cost(old.distance, old.generation);
+          const next = cost(distance, generation);
+          const better = fromTag && old.fromTag ? before > next
+            : old.fromTag !== fromTag ? fromTag
+              : before !== next ? before > next : old.date > date;
+          if (!better) return null;
+        }
+        const name = old || {};
+        names.set(id, Object.assign(name, { date, generation, distance, fromTag }));
+        return name;
+      };
+      for (const { id, tip, deref, date, fromTag } of tips) {
+        const start = update(id, date, 0, 0, fromTag);
+        if (!start) continue;
+        start.tip = deref ? `${tip}^0` : tip;
+        const stack = [id];
+        while (stack.length) {
+          const commit = this.getCommit(stack.pop());
+          const name = names.get(commit.id);
+          const queued = [];
+          commit.parents.forEach((parent, n) => {
+            const next = update(parent, date, n ? 0 : name.generation + 1, name.distance + (n ? MERGE : 1), fromTag);
+            if (!next) return;
+            const base = name.tip.replace(/\^0$/, '');
+            next.tip = n ? `${base}${name.generation > 0 ? `~${name.generation}` : ''}^${n + 1}` : name.tip;
+            queued.push(parent);
+          });
+          stack.push(...queued.reverse());
+        }
+      }
+      return new Map([...names].map(([id, { tip, generation }]) => [id, generation ? `${tip.replace(/\^0$/, '')}~${generation}` : tip]));
+    }
+
+    // git describe [opsiyalar] [<commit>...]
+    describeCommand(args) {
+      const flags = { '--tags': 'tags', '--all': 'all', '--long': 'long', '--always': 'always', '--exact-match': 'exact', '--first-parent': 'firstParent', '--contains': 'contains' };
+      const opts = { match: [], exclude: [] };
+      const revs = [];
+      const fail = (...text) => text.map(line => ({ cls: 'term-err', text: line }));
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        const [, key, value] = arg.match(/^--([a-z-]+)(?:=([^]*))?$/) || [];
+        if (arg === '--') { revs.push(...args.slice(i + 1)); break; }
+        if (!arg.startsWith('-')) revs.push(arg);
+        else if (Object.hasOwn(flags, arg)) opts[flags[arg]] = true;
+        else if (key === 'dirty') opts.dirty = value ?? '-dirty';
+        else if (key === 'match' || key === 'exclude') {
+          const pattern = value ?? args[++i];
+          if (pattern === undefined) return fail(`error: option \`${key}' requires a value`);
+          opts[key].push(pattern);
+        } else if (key === 'abbrev') {
+          if (value !== undefined && !/^\d+$/.test(value)) return fail("error: option `abbrev' expects a numerical value");
+          // git 4 dan qisqasini yozmaydi; simulyatorda id atigi 7 belgi
+          const n = value === undefined ? 7 : Number(value);
+          opts.abbrev = n && Math.min(Math.max(n, 4), 7);
+        } else return this.unsupportedOption('describe', arg);
+      }
+      if (opts.long && opts.abbrev === 0) return fail("fatal: options '--long' and '--abbrev=0' cannot be used together");
+
+      const refs = this.describeRefs(opts);
+      const lines = [];
+      if (opts.contains) {
+        const names = this.containingNames(refs, opts.all);
+        // name-rev kabi: avval hamma argument topiladi (topilmagani haqida ogohlantiradi), keyin nomlar chiqadi
+        const commits = [];
+        for (const rev of revs.length ? revs : ['HEAD']) {
+          const commit = this.resolveRev(rev);
+          if (commit) commits.push(commit);
+          else lines.push({ cls: 'term-warn', text: `Could not get sha1 for ${rev}. Skipping.` });
+        }
+        for (const { id } of commits) {
+          if (!names.has(id) && !opts.always) return [...lines, ...fail(`fatal: cannot describe '${id}'`)];
+          lines.push({ cls: '', text: names.get(id) ?? id });
+        }
+        return lines;
+      }
+
+      const names = this.describeNames(refs);
+      const noTags = !Object.keys(this.tags).length;
+      const tagHint = { cls: 'term-muted', text: 'Hali tag yo‘q. Annotated tag yarating: git tag -a v1.0.0 -m "birinchi versiya"' };
+      if (!names.size && !opts.always) return [...fail('fatal: No names found, cannot describe anything.'), ...(noTags ? [tagHint] : [])];
+      if (opts.dirty !== undefined && revs.length) return fail("fatal: option '--dirty' and commit-ishes cannot be used together");
+      const dirty = opts.dirty !== undefined && (this.staged.size > 0 || this.unstagedChanges()
+        .some(m => m.status === 'modified' && !m.notes?.every(note => note === 'untracked content')));
+
+      const warned = new Set();
+      let hint = null;
+      for (const rev of revs.length ? revs : ['HEAD']) {
+        const commit = this.resolveRev(rev);
+        if (!commit) return [...lines, ...fail(`fatal: Not a valid object name ${rev}`)];
+        const res = this.describeOne(commit, names, opts);
+        if (res.error) {
+          const why = !res.unannotated ? (noTags && !opts.exact ? tagHint : null)
+            : { cls: 'term-muted', text: 'Bor taglar lightweight (yozuvsiz): git describe --tags ishlating yoki git tag -a bilan yarating.' };
+          return [...lines, ...fail(...res.error), ...(why ? [why] : [])];
+        }
+        const { misnamed, depth } = res;
+        if (misnamed && !warned.has(misnamed.ref)) {
+          warned.add(misnamed.ref);
+          lines.push({ cls: 'term-warn', text: `warning: tag '${misnamed.ref}' is externally known as '${misnamed.tag}'` });
+        }
+        lines.push({ cls: '', text: res.text + (dirty ? opts.dirty : '') });
+        if (depth && opts.abbrev !== 0) {
+          hint ??= { cls: 'term-muted', text: `${res.name} — eng yaqin ${opts.all ? 'ref' : 'tag'}, ${depth} — undan keyingi commitlar soni, g${res.shortId} — "g" va commit id.` };
+        }
+      }
+      return hint ? [...lines, hint] : lines;
+    }
+
+    // git submodule status dagi nom: git-submodule kabi describe, --tags, --contains va --all --always navbat bilan sinaladi
     describeCommit(id) {
-      if (!this.commits.some(c => c.id === id)) return null;
-      const past = this.ancestors(id);
-      const nearest = refs => refs
-        .filter(([, tip]) => past.has(tip))
-        .map(([name, tip]) => ({ name, ahead: past.size - this.ancestors(tip).size }))
-        .reduce((best, ref) => (best && best.ahead <= ref.ahead ? best : ref), null);
-      const text = ({ name, ahead }) => (ahead ? `${name}-${ahead}-g${id}` : name);
-      const list = (refs, prefix = '') => Object.keys(refs).sort().map(name => [`${prefix}${name}`, refs[name]]);
-      const tag = nearest(list(this.tags));
-      if (tag) return text(tag);
-      const head = Object.hasOwn(this.remotes, 'origin') && `origin/${this.serverOf('origin')?.head}`;
-      const remoteHead = head && Object.hasOwn(this.tracking, head) ? [['remotes/origin/HEAD', this.tracking[head]]] : [];
-      const ref = nearest([...list(this.branches, 'heads/'), ...remoteHead, ...list(this.tracking, 'remotes/')]);
-      return ref ? text(ref) : id;
+      const commit = this.commits.find(c => c.id === id);
+      if (!commit) return null;
+      const tagged = this.describeNames(this.describeRefs({}));
+      for (const tags of [false, true]) {
+        const res = tagged.size ? this.describeOne(commit, tagged, { tags }) : {};
+        if (res.text) return res.text;
+      }
+      return this.containingNames(this.describeRefs({}), false).get(id)
+        ?? this.describeOne(commit, this.describeNames(this.describeRefs({ all: true })), { all: true, always: true }).text;
     }
 
     submoduleInit(links, root = this.folder) {
@@ -3909,20 +4184,26 @@
         const old = Object.hasOwn(refs, u.dst) ? refs[u.dst] : null;
         const ref = `${remote}/${u.dst}`;
         if (!u.id) {
-          delete refs[u.dst];
-          if (u.kind === 'heads') this.dropTracking(ref);
+          if (u.kind === 'tags') setTag(server, u.dst, null);
+          else {
+            delete refs[u.dst];
+            this.dropTracking(ref);
+          }
           done.push(this.refRow('-', '[deleted]', from));
           continue;
         }
         if (!old) done.push(this.refRow('*', u.kind === 'heads' ? '[new branch]' : '[new tag]', from, to));
-        else if (old !== u.id) {
+        else if (old !== u.id || (u.kind === 'tags' && server.annotated.get(u.dst)?.order !== u.note?.order)) {
           // Eski commit lokalda bo‘lmasa yoki tag ko‘chirilsa — bu majburiy almashtirish
           const known = u.kind === 'heads' && this.commits.some(c => c.id === old);
           done.push(known ? this.updateRow(old, u.id, from, to) : this.refRow('+', `${old}...${u.id}`, from, to, 'forced update'));
         }
         server.commits.push(...this.missingCommits(this.commits, server.commits, [u.id]));
+        if (u.kind === 'tags') {
+          setTag(server, u.dst, u.id, u.note);
+          continue;
+        }
         refs[u.dst] = u.id;
-        if (u.kind !== 'heads') continue;
         this.setTracking(ref, u.id);
         if (has('upstream') && u.srcBranch) {
           this.upstream[u.srcBranch] = { remote, branch: u.dst };
@@ -4010,7 +4291,7 @@
     resolvePushSource(src) {
       const unknown = { error: [{ cls: 'term-err', text: `error: src refspec ${src} does not match any` }] };
       const branch = name => ({ id: this.branches[name], kind: 'heads', name, label: name, srcBranch: name });
-      const tag = name => ({ id: this.tags[name], kind: 'tags', name, label: name });
+      const tag = name => ({ id: this.tags[name], note: this.annotated.get(name), kind: 'tags', name, label: name });
       if (src === 'HEAD' || src === '@') {
         return this.detached ? { id: this.head, label: 'HEAD' } : { ...branch(this.head), label: 'HEAD' };
       }
@@ -4025,10 +4306,11 @@
     }
 
     // Server push ni qabul qiladimi? null — ha, aks holda rad etish sababi
-    checkPush({ id, kind, dst }, server, remote, lease, force) {
+    checkPush({ id, kind, dst, note }, server, remote, lease, force) {
       const refs = server[kind === 'heads' ? 'branches' : 'tags'];
       const old = Object.hasOwn(refs, dst) ? refs[dst] : null;
-      if (old === id) return null;
+      // Tag uchun commitning o‘zi emas, annotatsiyasi ham bir xil bo‘lishi kerak
+      if (old === id && (kind !== 'tags' || !id || server.annotated.get(dst)?.order === note?.order)) return null;
       if (lease && !force) {
         const ref = `${remote}/${dst}`;
         const expected = kind === 'heads' && Object.hasOwn(this.tracking, ref) ? this.tracking[ref] : null;
@@ -4041,7 +4323,7 @@
       }
       if (!id || !old || lease || force) return null;
       if (kind === 'tags') {
-        return { text: 'already exists', hint: `Bu tag serverda boshqa commitda turibdi. Ko‘chirish: git push --force ${remote} ${dst}` };
+        return { text: 'already exists', hint: `Bu tag serverda ${old === id ? 'boshqa turda (lightweight/annotated)' : 'boshqa commitda'} turibdi. Ko‘chirish: git push --force ${remote} ${dst}` };
       }
       if (!this.commits.some(c => c.id === old)) {
         return { text: 'fetch first', hint: 'Serverda sizda yo‘q commitlar bor. Avval git pull qiling, keyin qayta push qiling.' };
