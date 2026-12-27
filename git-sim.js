@@ -115,10 +115,10 @@
             { cls: 'term-muted', text: '  git diff [--staged]        — o‘zgarishlar farqini ko‘rish' },
             { cls: 'term-muted', text: '  git restore [--staged] <f> — o‘zgarish/stagingni bekor qilish' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
-            { cls: 'term-muted', text: '  git branch [nom | -d nom]  — branch ro‘yxati / yaratish / o‘chirish' },
+            { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
             { cls: 'term-muted', text: '  git branch -r | -a         — origin dagi / barcha branchlar' },
-            { cls: 'term-muted', text: '  git switch [-c] <branch>   — branchga o‘tish / yangi ochish' },
-            { cls: 'term-muted', text: '  git checkout [-b] <branch> — branchga o‘tish / yangi ochish' },
+            { cls: 'term-muted', text: '  git switch [-c] <branch> [hash]   — branchga o‘tish / yangi ochish' },
+            { cls: 'term-muted', text: '  git checkout [-b] <branch> [hash] — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
             { cls: 'term-muted', text: '  git merge|rebase|revert|cherry-pick --continue|--abort — conflictdan keyin davom / bekor' },
             { cls: 'term-muted', text: '  git rebase <branch>        — branchga rebase qilish' },
@@ -127,7 +127,7 @@
             { cls: 'term-muted', text: '  git revert [-m 1] <hash>   — commitni teskari qilish' },
             { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
             { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
-            { cls: 'term-muted', text: '  git tag <nom>              — tag qo‘yish' },
+            { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
             { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
             { cls: 'term-muted', text: '  git fetch [origin] [branch] [--prune] — origin dagi yangiliklarni olish' },
             { cls: 'term-muted', text: '  git pull [--rebase|--no-rebase|--ff-only] — fetch + joriy branchga qo‘shish' },
@@ -348,9 +348,14 @@
           if (this.branches[name]) {
             return { lines: [{ cls: 'term-err', text: `fatal: A branch named '${name}' already exists.` }] };
           }
-          this.branches[name] = this.getHeadCommitId();
-          this.getBranchColor(name);
-          return { lines: [{ cls: 'term-ok', text: `Yangi branch yaratildi: ${name}` }] };
+          if (name.startsWith('-')) {
+            return { lines: [{ cls: 'term-err', text: `error: simulyatorda "git branch ${name}" opsiyasi qo‘llab-quvvatlanmaydi.` }] };
+          }
+          if (!this.isRefName(name)) return { lines: [{ cls: 'term-err', text: `fatal: '${name}' is not a valid branch name` }] };
+          const start = this.resolveRev(args[2] || 'HEAD');
+          if (!start) return { lines: [{ cls: 'term-err', text: `fatal: not a valid object name: '${args[2]}'` }] };
+          const linked = this.createBranch(name, start, args[2]);
+          return { lines: [...linked, { cls: 'term-ok', text: `Yangi branch yaratildi: ${name}` }] };
         }
 
         case 'switch':
@@ -363,12 +368,26 @@
             if (this.branches[target]) {
               return { lines: [{ cls: 'term-err', text: `fatal: A branch named '${target}' already exists.` }] };
             }
-            this.branches[target] = this.getHeadCommitId();
-            this.getBranchColor(target);
+            if (!this.isRefName(target)) return { lines: [{ cls: 'term-err', text: `fatal: '${target}' is not a valid branch name` }] };
+            const start = this.resolveRev(args[3] || 'HEAD');
+            if (!start) {
+              return {
+                lines: [{
+                  cls: 'term-err',
+                  text: sub === 'switch'
+                    ? `fatal: invalid reference: ${args[3]}`
+                    : `fatal: '${args[3]}' is not a commit and a branch '${target}' cannot be created from it`
+                }]
+              };
+            }
+            const dirty = this.findOverwritten(start.snapshot);
+            if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
+            this.moveTree(start.snapshot);
+            const linked = this.createBranch(target, start, args[3]);
             this.head = target;
             this.detached = false;
-            this.reflog.unshift({ head: this.branches[target], action: `checkout: moving to ${target}` });
-            return { lines: [{ cls: 'term-ok', text: `Switched to a new branch '${target}'` }] };
+            this.reflog.unshift({ head: start.id, action: `checkout: moving to ${target}` });
+            return { lines: [...linked, { cls: 'term-ok', text: `Switched to a new branch '${target}'` }] };
           }
 
           if (target === '-') {
@@ -632,13 +651,7 @@
           return { lines: this.bisectCommand(args[1], args.slice(2)) };
 
         case 'tag': {
-          const tagName = args[1];
-          if (!tagName) {
-            const tags = Object.keys(this.tags);
-            return { lines: tags.length ? tags.map(t => ({ cls: 'term-warn', text: t })) : [{ cls: 'term-muted', text: '(taglar yo‘q)' }] };
-          }
-          this.tags[tagName] = this.getHeadCommitId();
-          return { lines: [{ cls: 'term-ok', text: `Tag yaratildi: ${tagName} → ${this.getHeadCommitId()}` }] };
+          return { lines: this.tagCommand(args.slice(1)) };
         }
 
         case 'log': {
@@ -741,6 +754,58 @@
       const skip = this.ancestors(from.id);
       const wanted = this.ancestors(to.id);
       return this.commits.filter(c => wanted.has(c.id) && !skip.has(c.id));
+    }
+
+    // Branch ochadi. origin/x dan ochilsa, git kabi unga bog‘laydi va shu haqdagi qatorni qaytaradi
+    createBranch(name, start, rev) {
+      const isLocal = Object.hasOwn(this.branches, rev) || Object.hasOwn(this.tags, rev);
+      this.branches[name] = start.id;
+      this.getBranchColor(name);
+      if (!rev || isLocal || !Object.hasOwn(this.tracking, rev)) return [];
+      this.upstream[name] = rev.slice('origin/'.length);
+      return [{ cls: 'term-muted', text: `branch '${name}' set up to track '${rev}'.` }];
+    }
+
+    // git tag [-a] [-f] [-m xabar] <nom> [commit] | -d <nom>... | -l
+    tagCommand(args) {
+      const mIdx = args.indexOf('-m');
+      const names = args.filter((a, i) => !a.startsWith('-') && (mIdx === -1 || i !== mIdx + 1));
+      const opts = args.filter((a, i) => a.startsWith('-') && (mIdx === -1 || i !== mIdx + 1));
+      const has = (...list) => list.some(o => opts.includes(o));
+      const unknown = opts.find(o => !['-a', '--annotate', '-m', '-f', '--force', '-d', '--delete', '-l', '--list'].includes(o));
+      if (unknown) {
+        return [{ cls: 'term-err', text: `error: simulyatorda "git tag ${unknown}" opsiyasi qo‘llab-quvvatlanmaydi.` }];
+      }
+      if (has('-d', '--delete')) {
+        if (!names.length) return [{ cls: 'term-err', text: 'Tag nomini kiriting: git tag -d <nom>' }];
+        return names.map(name => {
+          if (!Object.hasOwn(this.tags, name)) return { cls: 'term-err', text: `error: tag '${name}' not found.` };
+          const id = this.tags[name];
+          delete this.tags[name];
+          return { cls: 'term-warn', text: `Deleted tag '${name}' (was ${id})` };
+        });
+      }
+      if (has('-l', '--list') && names.length) {
+        return [{ cls: 'term-err', text: 'error: simulyatorda git tag -l namuna (pattern) qabul qilmaydi.' }];
+      }
+      if (has('-l', '--list') || !args.length) {
+        const tags = Object.keys(this.tags);
+        return tags.length ? tags.map(t => ({ cls: 'term-warn', text: t })) : [{ cls: 'term-muted', text: '(taglar yo‘q)' }];
+      }
+      const [name, rev = 'HEAD'] = names;
+      if (!name) return [{ cls: 'term-err', text: 'Tag nomini kiriting: git tag <nom>' }];
+      if (names.length > 2) return [{ cls: 'term-err', text: 'fatal: too many arguments' }];
+      if (has('-a', '--annotate', '-m') && !args[mIdx + 1 || args.length]) {
+        return [{ cls: 'term-err', text: `Xabar kiriting: git tag -a ${name} -m "xabar"` }];
+      }
+      if (!this.isRefName(name)) return [{ cls: 'term-err', text: `fatal: '${name}' is not a valid tag name.` }];
+      const target = this.resolveRev(rev);
+      if (!target) return [{ cls: 'term-err', text: `fatal: Failed to resolve '${rev}' as a valid ref.` }];
+      if (Object.hasOwn(this.tags, name) && !has('-f', '--force')) {
+        return [{ cls: 'term-err', text: `fatal: tag '${name}' already exists` }];
+      }
+      this.tags[name] = target.id;
+      return [{ cls: 'term-ok', text: `Tag yaratildi: ${name} → ${target.id}` }];
     }
 
     // Lokal branch yoki origin/branch turgan commit
