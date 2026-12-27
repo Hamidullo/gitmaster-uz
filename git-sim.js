@@ -259,6 +259,191 @@
     return rules;
   }
 
+  // ---------- git archive ----------
+
+  const ARCHIVE_STEPS = 2e7; // bitta buyruqda namunalarni solishtirish qadamlari
+  const ARCHIVE_FORMATS = ['tar', 'tgz', 'tar.gz', 'zip'];
+  const ARCHIVE_HEADER = /^\[git archive\] format=(tar|tgz|tar\.gz|zip) commit=([0-9a-f]{7})$/;
+
+  // "*", "?", "[...]" namunasi -> (matn) => bool. globRegex dan farqli, ko‘p "*" da ham qotib qolmaydi:
+  // ish hajmi namuna × matn uzunligidan oshmaydi, budget esa butun buyruqni cheklaydi. pathname: "*" va "?" "/" dan o‘tmaydi (.gitattributes)
+  function globMatcher(pattern, pathname, budget) {
+    charge(budget, pattern.length);
+    const tokens = [];
+    const tokenRe = /\*+|\?|\[[!^]?\]?[^\]]*\]|\\?[^]/g;
+    const inPath = c => !pathname || c !== '/';
+    let match;
+    while ((match = tokenRe.exec(pattern))) {
+      const [token] = match;
+      if (token[0] === '*') {
+        const next = pattern[tokenRe.lastIndex];
+        // "**" faqat butun qism bo‘lsa "/" dan o‘tadi
+        const deep = pathname && token.length > 1 && (match.index === 0 || pattern[match.index - 1] === '/') && (next === undefined || next === '/');
+        if (deep && next === '/') {
+          tokens.push({ dirs: true });
+          tokenRe.lastIndex++;
+        } else {
+          tokens.push({ star: true, cross: deep || !pathname });
+        }
+      } else if (token === '?') {
+        tokens.push({ test: inPath });
+      } else if (token[0] === '[') {
+        let set = null;
+        try {
+          if (token.length > 1) set = new RegExp(`^${token.replace(/^\[!/, '[^')}$`);
+        } catch {
+          // noto‘g‘ri oraliq ([z-a]) hech narsaga mos kelmaydi
+        }
+        tokens.push({ test: c => Boolean(set) && inPath(c) && set.test(c) });
+      } else {
+        const literal = token[token.length - 1];
+        tokens.push({ test: c => c === literal });
+      }
+    }
+    const shortest = tokens.filter(t => t.test).length;
+    const last = tokens[tokens.length - 1];
+    return text => {
+      charge(budget, 10);
+      // Arzon tekshiruvlar: juda qisqa matn yoki oxirgi belgisi mos kelmasa, hisoblab o‘tirmaydi
+      if (text.length < shortest || (last?.test && !last.test(text[text.length - 1]))) return false;
+      // at[j] — shu paytgacha o‘qilgan namuna matnning dastlabki j belgisiga mos keladi
+      let at = new Uint8Array(text.length + 1);
+      let next = new Uint8Array(text.length + 1);
+      at[0] = 1;
+      for (const token of tokens) {
+        charge(budget, text.length);
+        let alive = 0;
+        let earlier = 0;
+        for (let j = 0; j <= text.length; j++) {
+          if (token.test) next[j] = j > 0 && at[j - 1] && token.test(text[j - 1]) ? 1 : 0;
+          else if (token.star) next[j] = at[j] || (j > 0 && next[j - 1] && (token.cross || text[j - 1] !== '/')) ? 1 : 0;
+          else {
+            next[j] = at[j] || (earlier && text[j - 1] === '/') ? 1 : 0;
+            earlier = earlier || at[j];
+          }
+          alive |= next[j];
+        }
+        if (!alive) return false;
+        [at, next] = [next, at];
+      }
+      return at[text.length] === 1;
+    };
+  }
+
+  // .gitattributes matni -> faqat export-ignore haqidagi qoidalar. Oxirgi mos kelgani g‘olib
+  function parseExportIgnore(text, budget) {
+    const rules = [];
+    for (const raw of text.replace(/^\uFEFF/, '').split('\n')) {
+      const line = raw.replace(/^[ \t\r]+/, '');
+      if (!line || line.startsWith('#') || line.startsWith('[attr]')) continue;
+      const quoted = /^"((?:[^"\\]|\\.)*)"([^]*)$/.exec(line);
+      const [, word, rest] = quoted || /^([^ \t\r]+)([^]*)$/.exec(line);
+      const pattern = quoted ? word.replace(/\\(.)/g, '$1') : word;
+      let set;
+      let valid = !pattern.startsWith('!');
+      for (const state of rest.split(/[ \t\r]+/).filter(Boolean)) {
+        const name = state.replace(/^[-!]/, '').split('=')[0];
+        if (!/^[A-Za-z0-9_.][-A-Za-z0-9_.]*$/.test(name)) valid = false;
+        if (name === 'export-ignore') set = state === 'export-ignore';
+      }
+      if (!valid || set === undefined) continue;
+      const dirOnly = pattern.endsWith('/');
+      const body = dirOnly ? pattern.slice(0, -1) : pattern;
+      if (body) rules.push({ set, dirOnly, anchored: body.includes('/'), match: globMatcher(body.replace(/^\//, ''), true, budget) });
+    }
+    return rules;
+  }
+
+  // "a/./b//../c" -> "a/c"; loyiha papkasidan tashqariga chiqsa null
+  function cleanPath(path) {
+    if (/^(\/|~(\/|$)|[a-z]:[/\\])/i.test(path)) return null;
+    const parts = [];
+    for (const part of path.split('/')) {
+      if (part === '..' && !parts.length) return null;
+      if (part === '..') parts.pop();
+      else if (part && part !== '.') parts.push(part);
+    }
+    return parts.join('/');
+  }
+
+  // Buyruqni so‘zlarga ajratadi; qo‘shtirnoq tashqarisidagi ">", ">>" va "|" alohida operator bo‘ladi
+  function shellSplit(input) {
+    const words = [];
+    let cur = '';
+    let started = false;
+    let quote = null;
+    const flush = () => {
+      if (started) words.push(cur);
+      cur = '';
+      started = false;
+    };
+    for (let i = 0; i < input.length; i++) {
+      const ch = input[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+        else cur += ch;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+        started = true;
+      } else if (ch === ' ' || ch === '\t') {
+        flush();
+      } else if (ch === '>' || ch === '|') {
+        flush();
+        const double = input[i + 1] === ch;
+        words.push({ op: double ? ch + ch : ch });
+        if (double) i++;
+      } else {
+        cur += ch;
+        started = true;
+      }
+    }
+    flush();
+    return words;
+  }
+
+  // tar opsiyalari ("tf", "-tzf x") -> { list, gzip, file } yoki null (simulyatorda yo‘q)
+  function tarOptions(words) {
+    const opts = { list: false, gzip: false, file: undefined };
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i];
+      if (word === '--list') opts.list = true;
+      else if (word.startsWith('--file=')) opts.file = word.slice(7);
+      else {
+        const dashed = word.startsWith('-') && word.length > 1;
+        if (!dashed && i) return null;
+        const letters = dashed ? word.slice(1) : word;
+        for (let k = 0; k < letters.length; k++) {
+          if (letters[k] === 't') opts.list = true;
+          else if (letters[k] === 'z') opts.gzip = true;
+          else if (letters[k] === 'f' && dashed) {
+            opts.file = letters.slice(k + 1) || words[++i];
+            if (opts.file === undefined) return { ...opts, missing: true };
+            break;
+          } else if (letters[k] === 'f') {
+            opts.file = words[++i];
+            if (opts.file === undefined) return { ...opts, missing: true };
+          } else if (letters[k] !== 'v') return null;
+        }
+      }
+    }
+    return opts;
+  }
+
+  const tarError = (...texts) => texts.map(text => ({ cls: 'term-err', text }));
+  const NOT_TAR = ['tar: This does not look like a tar archive', 'tar: Exiting with failure status due to previous errors'];
+  const NO_EXTRACT = [{ cls: 'term-err', text: 'Simulyatorda arxivni ochish (tar -x, unzip) va tar yaratish qo‘llab-quvvatlanmaydi. Faqat tarkibini ko‘rish mumkin: tar -tf <fayl> yoki unzip -l <fayl>.' }];
+
+  // tar o‘qiyotgan arxiv: format va yozuvlar. piped — siqilganini tar o‘zi aniqlamaydi
+  function tarListing(archive, gzip, piped) {
+    const [header, ...entries] = archive.split('\n');
+    const format = ARCHIVE_HEADER.exec(header)?.[1];
+    const packed = format === 'tgz' || format === 'tar.gz';
+    if (gzip && format && !packed) return tarError('gzip: stdin: not in gzip format', 'tar: Child returned status 1', 'tar: Error is not recoverable: exiting now');
+    if (!format || format === 'zip') return tarError(...NOT_TAR);
+    if (piped && packed && !gzip) return tarError('tar: Archive is compressed. Use -z option', 'tar: Error is not recoverable: exiting now');
+    return entries.filter(Boolean).map(text => ({ cls: '', text }));
+  }
+
   // ---------- git grep namunalari ----------
   // RegExp emas, NFA: exec sinxron, "(a+)+$" kabi namuna brauzerni qotirib qo‘ymasligi kerak.
   // Ish hajmi matn uzunligi × namuna uzunligidan oshmaydi, ustiga umumiy limit bor.
@@ -760,6 +945,8 @@
             { cls: 'term-muted', text: '  git show [--stat|--name-only|--oneline|-s] [rev|rev:fayl] [-- fayl] — commitni ko‘rish' },
             { cls: 'term-muted', text: '  git blame [-L a,b] [-w] [rev] <fayl> — har bir qatorni kim va qaysi commitda yozgan' },
             { cls: 'term-muted', text: '  git grep [-n|-i|-w|-l|-c] <namuna> [rev] [-- fayl] — fayllar ichidan qidirish' },
+            { cls: 'term-muted', text: '  git archive [--prefix=p/] [-o <fayl>] <rev> [yo‘l] — loyihadan arxiv (zip/tar) yasash' },
+            { cls: 'term-muted', text: '  tar -tf <fayl> | unzip -l <fayl> — arxiv tarkibini ko‘rish (Git buyrug‘i emas)' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
             { cls: 'term-muted', text: '  clear                      — terminalni tozalash' }
           ]
@@ -806,6 +993,8 @@
       if (/^teammate(\s|$)/.test(input)) {
         return { lines: this.teammateCommit(this.tokenize(input).slice(1)) };
       }
+
+      if (/^(tar|unzip)(\s|$)/.test(input)) return { lines: this.listArchive(shellSplit(input)) };
 
       if (!input.startsWith('git')) {
         return {
@@ -1454,6 +1643,14 @@
         case 'blame':
           return { lines: this.blameCommand(args.slice(1)) };
 
+        case 'archive': // ">" va "|" shu buyruqning o‘zida ajratiladi
+          try {
+            return { lines: this.archiveCommand(shellSplit(input).slice(2)) };
+          } catch (e) {
+            if (!e.tooBig) throw e;
+            return { lines: [{ cls: 'term-err', text: 'error: simulyatorda bu namunalar juda murakkab (solishtirish juda uzoqqa cho‘ziladi). Soddaroq yozing.' }] };
+          }
+
         case 'grep': // bo‘sh namuna ("") yo‘qolmasligi uchun qayta ajratiladi
           return this.grepCommand(this.tokenize(input.slice(3).trim(), true).slice(1));
 
@@ -2040,6 +2237,326 @@
     getParent(commit, n = 1) {
       const pid = commit.parents[n - 1];
       return pid ? this.getCommit(pid) : null;
+    }
+
+    // ---------- git archive (repozitoriyni o‘zgartirmaydi) ----------
+
+    // Buyruqda yozilgan yo‘ldagi fayl (submodule ichida ham): { files, name, isDir, parentOk } yoki { error }
+    fileAt(path) {
+      const clean = cleanPath(path);
+      if (clean === null) return { outside: true };
+      const under = (files, dir) => Object.keys(files).some(f => f.startsWith(`${dir}/`));
+      const target = this.writeTarget(clean);
+      if (target.error) return { isDir: this.linkFiles().some(f => f === clean || f.startsWith(`${clean}/`)), error: target.error };
+      const { files, name } = target;
+      const cut = name.lastIndexOf('/');
+      return {
+        files,
+        name,
+        isDir: !name || under(files, name) || /(^|\/)\.git$/.test(name),
+        parentOk: cut < 0 || under(files, name.slice(0, cut))
+      };
+    }
+
+    // "-o" yoki ">" uchun fayl ochiladimi: { files, name } yoki { reason } / { error }
+    archiveTarget(path) {
+      const at = this.fileAt(path);
+      if (at.outside) return { error: [{ cls: 'term-err', text: `error: simulyatorda arxivni faqat loyiha papkasi ichiga yozish mumkin: '${path}'` }] };
+      if (at.isDir || (path.endsWith('/') && !at.error)) return { reason: 'Is a directory' };
+      if (at.error) return { error: at.error };
+      return at.parentOk ? at : { reason: 'No such file or directory' };
+    }
+
+    // words — "git archive" dan keyingi so‘zlar, operatorlar bilan
+    archiveCommand(words) {
+      const fatal = text => [{ cls: 'term-err', text: `fatal: ${text}` }];
+      const unsupported = what => this.unsupportedOption('archive', what);
+      const usage = [
+        'usage: git archive [<options>] <tree-ish> [<path>...]',
+        '   or: git archive --list',
+        '   or: git archive --remote <repo> [--exec <cmd>] [<options>] <tree-ish> [<path>...]',
+        '   or: git archive --remote <repo> [--exec <cmd>] --list'
+      ].map(text => ({ cls: 'term-muted', text }));
+      const usageError = text => [{ cls: 'term-err', text: `error: ${text}` }, ...usage];
+      const needsValue = name => [{ cls: 'term-err', text: `error: ${name} requires a value` }];
+
+      // Shell qismi: "> fayl" va "| tar -t"
+      let args = words;
+      let pipe = null;
+      let redirect = null;
+      const bar = args.findIndex(w => w.op === '|');
+      if (bar >= 0) {
+        const [command, ...rest] = args.slice(bar + 1);
+        args = args.slice(0, bar);
+        const tar = command === 'tar' && rest.every(w => typeof w === 'string') ? tarOptions(rest) : null;
+        if (command === 'tar' && (tar ? !tar.list : rest.some(w => /^(-?[a-z]*x|--extract)/.test(w)))) return NO_EXTRACT;
+        if (!tar || tar.missing || (tar.file !== undefined && tar.file !== '-')) {
+          return [{ cls: 'term-err', text: 'error: simulyatorda "git archive" dan keyin faqat "| tar -t" ishlaydi.' }];
+        }
+        pipe = tar;
+      }
+      const arrow = args.findIndex(w => typeof w !== 'string');
+      if (arrow >= 0) {
+        const [{ op }, path, ...rest] = args.slice(arrow);
+        args = [...args.slice(0, arrow), ...rest];
+        if (typeof path !== 'string') return [{ cls: 'term-err', text: "bash: syntax error near unexpected token `newline'" }];
+        if (op !== '>' || pipe || args.some(w => typeof w !== 'string') || /^\d$/.test(args[args.length - 1] ?? '')) {
+          return [{ cls: 'term-err', text: 'error: simulyatorda yo‘naltirishning faqat "git archive ... > fayl" ko‘rinishi ishlaydi.' }];
+        }
+        const target = this.archiveTarget(path);
+        if (target.reason) return [{ cls: 'term-err', text: `bash: ${path}: ${target.reason}` }];
+        if (target.error) return target.error;
+        redirect = { ...target, path };
+      }
+
+      // git avval -o ni o‘qib faylni ochadi, qolgan opsiyalarni keyin tekshiradi
+      let output;
+      const kept = [];
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === '--' || arg === '--end-of-options') {
+          kept.push(...args.slice(i));
+          break;
+        }
+        if (arg === '-o' || arg === '--output') {
+          if (i + 1 === args.length) return needsValue(arg === '-o' ? "switch `o'" : "option `output'");
+          output = args[++i];
+        } else if (arg.startsWith('-o')) output = arg.slice(2);
+        else if (arg.startsWith('--output=')) output = arg.slice(9);
+        else if (arg === '--no-output') output = undefined;
+        else kept.push(arg);
+      }
+      let out = null;
+      if (output) {
+        const target = this.archiveTarget(output);
+        if (target.reason) return fatal(`could not open '${output}' for writing: ${target.reason}`);
+        if (target.error) return target.error;
+        out = { ...target, path: output };
+      }
+
+      const long = ['format', 'prefix', 'add-file', 'verbose', 'worktree-attributes', 'list', 'output', 'remote', 'exec', 'mtime', 'add-virtual-file', 'recurse'];
+      const valued = ['format', 'prefix', 'add-file'];
+      const supported = [...valued, 'verbose', 'worktree-attributes', 'list'];
+      const opts = { prefix: '' };
+      const extras = []; // --add-file: [nom, matn]
+      const names = [];
+      for (let i = 0; i < kept.length; i++) {
+        const arg = kept[i];
+        if (arg === '--' || arg === '--end-of-options') {
+          // tree-ish dan keyingi "--" tashlanadi, undan keyingi hamma narsa yo‘l
+          names.push(...kept.slice(i + 1));
+          break;
+        }
+        if (arg.startsWith('--')) {
+          const equals = arg.indexOf('=');
+          const typed = arg.slice(2, equals < 0 ? undefined : equals);
+          const attached = equals < 0 ? undefined : arg.slice(equals + 1);
+          const negated = typed.startsWith('no-');
+          const base = negated ? typed.slice(3) : typed;
+          const found = long.includes(base) ? [base] : long.filter(name => base && name.startsWith(base));
+          if (!found.length) return usageError(`unknown option \`${arg.slice(2)}'`);
+          const [name] = found;
+          if (name === 'output') return fatal('Unexpected option --output');
+          if (found.length > 1 || !supported.includes(name)) return unsupported(arg);
+          if (negated) {
+            if (name === 'add-file') extras.length = 0;
+            else opts[name] = name === 'prefix' ? '' : undefined;
+          } else if (!valued.includes(name)) {
+            if (attached !== undefined) return [{ cls: 'term-err', text: `error: option \`${name}' takes no value` }];
+            opts[name] = name !== 'verbose' || !opts.verbose;
+          } else {
+            const value = attached ?? kept[++i];
+            if (value === undefined) return needsValue(`option \`${name}'`);
+            if (name !== 'add-file') {
+              opts[name] = value;
+              continue;
+            }
+            const at = this.fileAt(value);
+            if (value && at.isDir) return fatal(`Not a regular file: ${value}`);
+            if (!value || !at.files || !Object.hasOwn(at.files, at.name)) return fatal(`File not found: ${value}`);
+            extras.push([opts.prefix + at.name.slice(at.name.lastIndexOf('/') + 1), at.files[at.name]]);
+          }
+        } else if (arg.length > 1 && arg.startsWith('-')) {
+          for (const { 1: digits, 2: ch, index: match } of arg.slice(1).matchAll(/(\d+)|([^])/g)) {
+            if (digits) opts.level = Number(digits);
+            else if (ch === 'v') opts.verbose = !opts.verbose; // git da 1 bitli hisoblagich: "-vv" o‘chiradi
+            else if (ch === 'l') opts.list = true;
+            else if (ch === 'o') return match === arg.length - 2 && i + 1 === kept.length ? needsValue("switch `o'") : fatal('Unexpected option --output');
+            else if (ch === 'h') return usage;
+            else return usageError(`unknown switch \`${ch}'`);
+          }
+        } else {
+          names.push(arg);
+        }
+      }
+
+      const target = out || redirect;
+      if (out && (redirect || pipe)) {
+        return [{ cls: 'term-err', text: 'error: simulyatorda -o bilan birga ">" yoki "|" yozib bo‘lmaydi.' }];
+      }
+      // Faylga yozish: bitta natija qatori va eslatmalar
+      const save = (text, message, notes = []) => {
+        target.files[target.name] = text;
+        return [{ cls: 'term-ok', text: message }, ...notes.map(note => ({ cls: 'term-muted', text: note }))];
+      };
+
+      if (opts.list) {
+        if (names.length) return fatal(`extra command line parameter '${names[0]}'`);
+        if (pipe) return tarError(...NOT_TAR);
+        return target ? save(`${ARCHIVE_FORMATS.join('\n')}\n`, `Formatlar ro‘yxati ${target.path} ga yozildi`) : ARCHIVE_FORMATS.map(text => ({ cls: '', text }));
+      }
+      const [treeish, ...specs] = names;
+      const budget = { steps: ARCHIVE_STEPS };
+      if (treeish === undefined) return usage;
+
+      const fromName = out && ARCHIVE_FORMATS.find(f => out.path.length > f.length + 1 && out.path.endsWith(`.${f}`));
+      const format = opts.format ?? (fromName || 'tar');
+      if (!ARCHIVE_FORMATS.includes(format)) return fatal(`Unknown archive format '${format}'`);
+      if (opts.level !== undefined && (format === 'tar' || opts.level > 9)) return fatal(`Argument not supported for format '${format}': -${opts.level}`);
+
+      const tree = this.archiveTree(treeish);
+      if (tree.error) return tree.error;
+      const { snapshot, commit } = tree;
+
+      const paths = [];
+      for (const spec of specs) {
+        if (!spec) return fatal('empty string is not a valid pathspec. please use . instead if you meant to match all paths');
+        if (spec.startsWith(':')) return unsupported(spec);
+        const clean = cleanPath(spec);
+        if (clean === null) return fatal(`${spec}: '${spec}' is outside repository at '~/${this.folder}'`);
+        const slash = clean && /\/\.?$/.test(spec);
+        const wild = !slash && /[*?[\\]/.test(clean);
+        paths.push({ spec, name: clean, slash, glob: wild ? globMatcher(clean, false, budget) : null, inner: new Map() });
+      }
+      // git turgan papkasining nomini harfma-harf ham solishtiradi: "[a]/*" "[a]" papkasidagi fayllarga mos keladi
+      const rest = ({ name, glob, inner }, path) => {
+        const cut = path.lastIndexOf('/');
+        const dir = path.slice(0, cut);
+        if (!glob || cut < 0 || !name.startsWith(`${dir}/`)) return false;
+        if (!inner.has(dir)) inner.set(dir, globMatcher(name.slice(dir.length + 1), false, budget));
+        return inner.get(dir)(path.slice(cut + 1));
+      };
+      // Yo‘lning o‘zi, papka ichi yoki namuna. Namuna papka nomiga mos kelsa, ichidagi fayllar olinmaydi
+      const matches = (spec, path, isDir) => !spec.name || path.startsWith(`${spec.name}/`)
+        || (path === spec.name && (isDir || !spec.slash)) || Boolean(spec.glob && spec.glob(path));
+
+      const files = Object.keys(snapshot).sort();
+      const isLink = f => Boolean(linkId(snapshot[f]));
+      const dirs = new Set(files.flatMap(parentDirs));
+      for (const path of paths) {
+        if (path.name && !files.some(f => matches(path, f, isLink(f)) || rest(path, f)) && ![...dirs].some(d => matches(path, d, true))) {
+          return fatal(`pathspec '${path.spec}' did not match any files`);
+        }
+      }
+
+      // export-ignore arxivlanayotgan daraxtdagi .gitattributes dan olinadi (--worktree-attributes: faqat ishchi papkadagidan)
+      const source = opts['worktree-attributes'] ? this.files : snapshot;
+      // Eng ichki papka birinchi. Fayl yo‘q papkalar ro‘yxatda ham yo‘q: chuqur yo‘lda har papkani tekshirib o‘tirmaydi
+      const rules = Object.keys(source).filter(f => /(^|\/)\.gitattributes$/.test(f)).sort((a, b) => b.length - a.length)
+        .map(f => ({ dir: f.slice(0, -'.gitattributes'.length), list: parseExportIgnore(String(source[f]), budget) }));
+      const checked = new Map();
+      const ignored = (path, isDir) => {
+        if (checked.has(path)) return checked.get(path);
+        const base = path.slice(path.lastIndexOf('/') + 1);
+        let rule;
+        for (const { dir, list } of rules) {
+          if (!path.startsWith(dir)) continue;
+          const relative = path.slice(dir.length);
+          rule = list.findLast(r => (isDir || !r.dirOnly) && r.match(r.anchored ? relative : base));
+          if (rule) break;
+        }
+        checked.set(path, Boolean(rule?.set));
+        return checked.get(path);
+      };
+
+      const { prefix } = opts;
+      const entries = prefix.endsWith('/') ? [prefix.replace(/\/+$/, '/')] : [];
+      let count = 0;
+      const added = new Set();
+      for (const f of files) {
+        if (paths.length && !paths.some(path => matches(path, f, isLink(f)) || rest(path, f))) continue;
+        const parents = parentDirs(f);
+        if (parents.some(dir => ignored(dir, true))) continue;
+        // git papkani ichidagi fayl ko‘rilganda yozadi: fayl ignore bo‘lsa ham papka qoladi, faqat ichki papkalari ignore bo‘lsa yo‘q
+        for (const dir of parents) {
+          if (added.has(dir)) continue;
+          added.add(dir);
+          entries.push(`${prefix}${dir}/`);
+        }
+        if (ignored(f, isLink(f))) continue;
+        entries.push(`${prefix}${f}${isLink(f) ? '/' : ''}`);
+        if (!isLink(f)) count++;
+      }
+      const shown = opts.verbose ? entries.map(text => ({ cls: 'term-muted', text })) : [];
+      entries.push(...extras.map(([name]) => name));
+      count += extras.length;
+      const archive = [`[git archive] format=${format} commit=${commit.id}`, ...entries].join('\n') + '\n';
+
+      if (pipe) return [...shown, ...tarListing(archive, pipe.gzip, true)];
+      if (!target) {
+        return [...shown, { cls: 'term-muted', text: 'Haqiqiy Git bu yerda arxivning ikkilik (binary) baytlarini terminalga chiqaradi. Faylga yozing: -o loyiha.zip, yoki tarkibini ko‘ring: | tar -t' }];
+      }
+      const notes = [];
+      if (redirect && !opts.format && /\.(zip|tgz|tar\.gz)$/.test(target.path)) {
+        notes.push(`Eslatma: ">" da format fayl nomidan olinmaydi — ${target.path} aslida tar. Format uchun -o ${target.path} yoki --format yozing.`);
+      }
+      const dirty = [...this.staged].some(f => f !== target.name) || this.unstagedChanges().some(m => m.file !== target.name);
+      if (dirty) notes.push('Eslatma: arxivga faqat commit qilingan mazmun kiradi — ishchi papkadagi o‘zgarishlar va untracked fayllar unda yo‘q.');
+      return [...shown, ...save(archive, `Arxiv tayyor: ${target.path} (${format}, ${count} ta fayl)`, notes)];
+    }
+
+    // <rev> yoki <rev>:<papka> -> { snapshot, commit } yoki { error }
+    archiveTree(treeish) {
+      const fail = text => ({ error: [{ cls: 'term-err', text: `fatal: ${text}: ${treeish}` }] });
+      const invalid = () => fail('not a valid object name');
+      if (treeish.includes('^{')) return { error: this.unsupportedOption('archive', treeish) };
+      const colon = treeish.indexOf(':');
+      if (colon === 0) return this.indexValue(treeish.slice(1)) === undefined ? invalid() : fail('not a tree object');
+      const commit = this.resolveRev(colon < 0 ? treeish : treeish.slice(0, colon));
+      if (!commit) return invalid();
+      let dir = colon < 0 ? '' : treeish.slice(colon + 1);
+      if (/^\.\.?(\/|$)/.test(dir)) dir = cleanPath(dir);
+      else dir = dir.replace(/\/$/, '');
+      const slash = treeish.endsWith('/');
+      if (dir === null || (dir && dir.split('/').some(part => ['', '.', '..'].includes(part)))) return invalid();
+      if (!dir) return { snapshot: commit.snapshot, commit };
+      if (Object.hasOwn(commit.snapshot, dir)) return slash ? invalid() : fail('not a tree object');
+      const inside = Object.keys(commit.snapshot).filter(f => f.startsWith(`${dir}/`));
+      if (!inside.length) return invalid();
+      return { snapshot: Object.fromEntries(inside.map(f => [f.slice(dir.length + 1), commit.snapshot[f]])), commit };
+    }
+
+    // tar -tf <fayl> va unzip -l <fayl>: faqat simulyatorda yasalgan arxiv ro‘yxati
+    listArchive([command, ...words]) {
+      if (words.some(w => typeof w !== 'string')) {
+        return [{ cls: 'term-err', text: `error: simulyatorda "${command}" bilan ">" va "|" ishlamaydi.` }];
+      }
+      const read = path => {
+        const at = this.fileAt(path);
+        if (at.isDir) return { isDir: true };
+        return { text: at.files ? fileIn(at.files, at.name) : undefined };
+      };
+      if (command === 'unzip') {
+        const [flag, path, extra] = words;
+        if (flag !== '-l' || !path || extra !== undefined) return flag && flag !== '-l' ? NO_EXTRACT : tarError('usage: unzip -l <fayl>');
+        const found = [path, `${path}.zip`].map(name => ({ name, ...read(name) })).find(f => f.text !== undefined);
+        if (!found) return tarError(`unzip:  cannot find or open ${path}, ${path}.zip or ${path}.ZIP.`);
+        const [header, ...entries] = String(found.text).split('\n');
+        if (ARCHIVE_HEADER.exec(header)?.[1] !== 'zip') {
+          return [...tarError(`unzip:  cannot find zipfile directory in ${found.name}`), { cls: 'term-muted', text: `${found.name} zip arxiv emas.` }];
+        }
+        const names = entries.filter(Boolean);
+        return [`Archive:  ${found.name}`, ...names, '---------', `${names.length} files`].map(text => ({ cls: '', text }));
+      }
+      const opts = tarOptions(words);
+      if (!opts) return NO_EXTRACT;
+      if (!opts.list || opts.file === undefined || opts.file === '-') {
+        return words.length && !opts.list ? NO_EXTRACT : tarError('usage: tar -tf <fayl>');
+      }
+      const { text, isDir } = read(opts.file);
+      if (isDir) return tarError(`tar: ${opts.file}: Cannot read: Is a directory`, 'tar: Error is not recoverable: exiting now');
+      if (text === undefined) return tarError(`tar: ${opts.file}: Cannot open: No such file or directory`, 'tar: Error is not recoverable: exiting now');
+      return tarListing(String(text), opts.gzip, false);
     }
 
     // HEAD, HEAD~2, HEAD^, HEAD@{1}, branch, tag, remote/branch yoki hash -> commit (topilmasa null)
