@@ -203,74 +203,36 @@
     return [...lines, summary].map(text => ({ cls: '', text }));
   }
 
-  // ---------- Yo‘l namunalari (git rm, git clean va .gitignore) ----------
+  // ---------- Yo‘l namunalari (git rm, clean, archive, describe --match va .gitignore) ----------
 
-  // star va one — "*" va "?" ning regex ko‘rinishi
-  const globSource = (glob, star, one) => glob.replace(/\*+|\?|\[[!^]?[^\]\\]+\]|\\?[^]/g, token => {
-    if (token[0] === '*') return star;
-    if (token === '?') return one;
-    if (token[0] === '[' && token.length > 1) return token.replace(/^\[!/, '[^');
-    return token[token.length - 1].replace(/[\\^$.*+?()[\]{}|/]/, '\\$&');
-  });
+  const PATH_MAX = 4096; // bundan uzun yo‘l haqiqiy diskda bo‘lmaydi
 
-  function globRegex(source) {
-    try {
-      return new RegExp(`^${source}$`);
-    } catch {
-      return /(?!)/; // noto‘g‘ri namuna ([z-a]) hech narsaga mos kelmaydi
+  // "[...]" ichi -> (belgi) => bool, git wildmatch kabi: teskari oraliqdan ([z-a]) faqat birinchi belgi qoladi
+  function charSet(body) {
+    const negate = body[0] === '!' || body[0] === '^';
+    const singles = new Set();
+    const ranges = [];
+    const chars = [...body.slice(negate ? 1 : 0).matchAll(/\\([^])|[^]/g)].map(([all, escaped]) => ({ char: escaped ?? all, dash: all === '-' }));
+    let from = null;
+    for (let i = 0; i < chars.length; i++) {
+      const { char, dash } = chars[i];
+      if (dash && from !== null && i + 1 < chars.length) {
+        ranges.push([from, chars[++i].char]);
+        from = null;
+      } else {
+        singles.add(char);
+        from = char;
+      }
     }
+    return c => (singles.has(c) || ranges.some(([lo, hi]) => lo <= c && c <= hi)) !== negate;
   }
 
-  // Buyruqda yozilgan yo‘l: fayl, papka yoki namuna. Git pathspecida "*" va "?" "/" ga ham mos keladi.
-  // Natija: 'path' (yo‘lning o‘zi yoki namuna), 'inside' (yozilgan papka ichida) yoki null
-  function matchPath(spec, path, isDir = false) {
-    const clean = spec.replace(/^(\.\/+)+/, '');
-    const name = clean.replace(/\/+$/, '');
-    if (name === '' || name === '.' || path.startsWith(`${name}/`)) return 'inside';
-    if (clean !== name && !isDir) return null;
-    if (path === name) return 'path';
-    // Git papkani "papka/" deb solishtiradi: "m*" mix/ ga mos, "mi?" esa yo‘q
-    return globRegex(globSource(name, '[^]*', '[^]')).test(isDir ? `${path}/` : path) ? 'path' : null;
-  }
-
-  // "a/b/c.js" -> ['a', 'a/b']
-  const parentDirs = path => path.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
-
-  // .gitignore matni -> qoidalar. Oxirgi mos kelgan qoida g‘olib
-  function parseIgnore(text) {
-    const rules = [];
-    text.split('\n').forEach((raw, index) => {
-      const line = raw.replace(/\r$/, '').replace(/(\\ )? *$/, '$1');
-      if (!line || line.startsWith('#')) return;
-      const negate = line.startsWith('!');
-      const body = negate ? line.slice(1) : line;
-      const dirOnly = body.endsWith('/');
-      const pattern = dirOnly ? body.slice(0, -1) : body;
-      if (!pattern) return;
-      const anchored = pattern.includes('/');
-      const parts = pattern.replace(/^\//, '').split('/');
-      const source = parts.map((part, i) => {
-        const last = i === parts.length - 1;
-        if (part === '**') return last ? '[^]*' : '(?:[^]+/)?';
-        return globSource(part, '[^/]*', '[^/]') + (last ? '' : '/');
-      }).join('');
-      rules.push({ negate, dirOnly, anchored, regex: globRegex(source), line: index + 1, text: line });
-    });
-    return rules;
-  }
-
-  // ---------- git archive ----------
-
-  const ARCHIVE_STEPS = 2e7; // bitta buyruqda namunalarni solishtirish qadamlari
-  const ARCHIVE_FORMATS = ['tar', 'tgz', 'tar.gz', 'zip'];
-  const ARCHIVE_HEADER = /^\[git archive\] format=(tar|tgz|tar\.gz|zip) commit=([0-9a-f]{7})$/;
-
-  // "*", "?", "[...]" namunasi -> (matn) => bool. globRegex dan farqli, ko‘p "*" da ham qotib qolmaydi:
-  // ish hajmi namuna × matn uzunligidan oshmaydi, budget esa butun buyruqni cheklaydi. pathname: "*" va "?" "/" dan o‘tmaydi (.gitattributes)
+  // "*", "?", "[...]" namunasi -> (matn) => bool. RegExp emas: ko‘p "*" da ham qotib qolmaydi,
+  // ish hajmi namuna × matn uzunligidan oshmaydi, budget esa butun buyruqni cheklaydi. pathname: "*" va "?" "/" dan o‘tmaydi (.gitignore, .gitattributes)
   function globMatcher(pattern, pathname, budget) {
-    charge(budget, pattern.length);
+    if (budget) charge(budget, pattern.length);
     const tokens = [];
-    const tokenRe = /\*+|\?|\[[!^]?\]?[^\]]*\]|\\?[^]/g;
+    const tokenRe = /\*+|\?|\[(?:[!^]|(?![!^]))(?:\\[^]|[^\\])(?:\\[^]|[^\]\\])*\]|\\?[^]/g;
     const inPath = c => !pathname || c !== '/';
     let match;
     while ((match = tokenRe.exec(pattern))) {
@@ -288,13 +250,9 @@
       } else if (token === '?') {
         tokens.push({ test: inPath });
       } else if (token[0] === '[') {
-        let set = null;
-        try {
-          if (token.length > 1) set = new RegExp(`^${token.replace(/^\[!/, '[^')}$`);
-        } catch {
-          // noto‘g‘ri oraliq ([z-a]) hech narsaga mos kelmaydi
-        }
-        tokens.push({ test: c => Boolean(set) && inPath(c) && set.test(c) });
+        if (token.length === 1) return () => false; // yopilmagan "[": git da butun namuna hech narsaga mos kelmaydi
+        const set = charSet(token.slice(1, -1));
+        tokens.push({ test: c => inPath(c) && set(c) });
       } else {
         const literal = token[token.length - 1];
         tokens.push({ test: c => c === literal });
@@ -303,7 +261,8 @@
     const shortest = tokens.filter(t => t.test).length;
     const last = tokens[tokens.length - 1];
     return text => {
-      charge(budget, 10);
+      if (budget) charge(budget, 10);
+      else if (text.length > PATH_MAX) return false;
       // Arzon tekshiruvlar: juda qisqa matn yoki oxirgi belgisi mos kelmasa, hisoblab o‘tirmaydi
       if (text.length < shortest || (last?.test && !last.test(text[text.length - 1]))) return false;
       // at[j] — shu paytgacha o‘qilgan namuna matnning dastlabki j belgisiga mos keladi
@@ -311,7 +270,7 @@
       let next = new Uint8Array(text.length + 1);
       at[0] = 1;
       for (const token of tokens) {
-        charge(budget, text.length);
+        if (budget) charge(budget, text.length);
         let alive = 0;
         let earlier = 0;
         for (let j = 0; j <= text.length; j++) {
@@ -329,6 +288,44 @@
       return at[text.length] === 1;
     };
   }
+
+  // Buyruqda yozilgan yo‘l: fayl, papka yoki namuna. Git pathspecida "*" va "?" "/" ga ham mos keladi.
+  // Natija: 'path' (yo‘lning o‘zi yoki namuna), 'inside' (yozilgan papka ichida) yoki null
+  function matchPath(spec, path, isDir = false) {
+    const clean = spec.replace(/^(\.\/+)+/, '');
+    const name = clean.replace(/\/+$/, '');
+    if (name === '' || name === '.' || path.startsWith(`${name}/`)) return 'inside';
+    if (clean !== name && !isDir) return null;
+    if (path === name) return 'path';
+    // Git papkani "papka/" deb solishtiradi: "m*" mix/ ga mos, "mi?" esa yo‘q
+    return /[*?[\\]/.test(name) && globMatcher(name, false)(isDir ? `${path}/` : path) ? 'path' : null;
+  }
+
+  // "a/b/c.js" -> ['a', 'a/b']
+  const parentDirs = path => path.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+
+  // .gitignore matni -> qoidalar. Oxirgi mos kelgan qoida g‘olib
+  function parseIgnore(text) {
+    const rules = [];
+    text.split('\n').forEach((raw, index) => {
+      const line = raw.replace(/\r$/, '').replace(/(\\ )? *$/, '$1');
+      if (!line || line.startsWith('#')) return;
+      const negate = line.startsWith('!');
+      const body = negate ? line.slice(1) : line;
+      const dirOnly = body.endsWith('/');
+      const pattern = dirOnly ? body.slice(0, -1) : body;
+      if (!pattern) return;
+      const anchored = pattern.includes('/');
+      rules.push({ negate, dirOnly, anchored, match: globMatcher(pattern.replace(/^\//, ''), true), line: index + 1, text: line });
+    });
+    return rules;
+  }
+
+  // ---------- git archive ----------
+
+  const ARCHIVE_STEPS = 2e7; // bitta buyruqda namunalarni solishtirish qadamlari
+  const ARCHIVE_FORMATS = ['tar', 'tgz', 'tar.gz', 'zip'];
+  const ARCHIVE_HEADER = /^\[git archive\] format=(tar|tgz|tar\.gz|zip) commit=([0-9a-f]{7})$/;
 
   // .gitattributes matni -> faqat export-ignore haqidagi qoidalar. Oxirgi mos kelgani g‘olib
   function parseExportIgnore(text, budget) {
@@ -2667,7 +2664,7 @@
       const rules = parseIgnore(String(fileIn(this.files, '.gitignore') ?? ''));
       const lastRule = (path, isDir) => {
         const name = path.slice(path.lastIndexOf('/') + 1);
-        return rules.findLast(r => (isDir || !r.dirOnly) && r.regex.test(r.anchored ? path : name));
+        return rules.findLast(r => (isDir || !r.dirOnly) && r.match(r.anchored ? path : name));
       };
       return (path, isDir = false) => {
         if (!rules.length) return null;
@@ -4290,19 +4287,6 @@
 
     // ---------- git describe ----------
 
-    // --match/--exclude namunasi (git wildmatch, bayroqsiz: * va ? "/" ni ham qamraydi)
-    refGlob(pattern) {
-      const source = pattern.replace(/\\([^])|\[([!^]?)(\]?(?:\\[^]|[^\]])*)\]|(\*)|(\?)|([^])/g, (all, escaped, negate, set, star, one, char) => {
-        if (set !== undefined) return `[${negate ? '^' : ''}${set.replace(/\\([^])|([[\]^])/g, (_, e, special) => (special || !/\w/.test(e) ? '\\' : '') + (special ?? e))}]`;
-        if (star) return '[^]*';
-        if (one) return '[^]';
-        const literal = escaped ?? char;
-        // yopilmagan "[" yoki oxiridagi "\" hech narsaga mos kelmaydi
-        return char === '[' || char === '\\' ? '(?!)' : literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      });
-      try { return new RegExp(`^(?:${source})$`); } catch { return /(?!)/; }
-    }
-
     // describe ko‘radigan reflar, "refs/" dan keyingi nomi bo‘yicha tartiblangan. note — annotated tag ma’lumoti
     describeRefs({ all, match = [], exclude = [] }) {
       const list = (refs, prefix) => Object.keys(refs).map(short => ({ name: prefix + short, short, id: refs[short] }));
@@ -4312,9 +4296,9 @@
         const remoteHead = head && Object.hasOwn(this.tracking, head) ? { 'origin/HEAD': this.tracking[head] } : {};
         refs.push(...list(this.branches, 'heads/'), ...list({ ...this.tracking, ...remoteHead }, 'remotes/'));
       }
-      const [wanted, unwanted] = [match, exclude].map(patterns => patterns.map(p => this.refGlob(p)));
+      const [wanted, unwanted] = [match, exclude].map(patterns => patterns.map(p => globMatcher(p, false)));
       return refs
-        .filter(({ short }) => !unwanted.some(re => re.test(short)) && (!wanted.length || wanted.some(re => re.test(short))))
+        .filter(({ short }) => !unwanted.some(fits => fits(short)) && (!wanted.length || wanted.some(fits => fits(short))))
         .sort((a, b) => (a.name < b.name ? -1 : 1));
     }
 
