@@ -363,7 +363,7 @@
             { cls: 'term-muted', text: '  git worktree list | remove <papka> | move | lock | unlock' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
             { cls: 'term-muted', text: '  git merge|rebase|revert|cherry-pick --continue|--abort — conflictdan keyin davom / bekor' },
-            { cls: 'term-muted', text: '  git rebase <branch>        — branchga rebase qilish' },
+            { cls: 'term-muted', text: '  git rebase <asos> [branch] — joriy (yoki ko‘rsatilgan) branchni asos ustiga ko‘chirish' },
             { cls: 'term-muted', text: '  git stash [pop|list]       — vaqtincha saqlash' },
             { cls: 'term-muted', text: '  git reset --soft|--mixed|--hard <HEAD~n|hash|branch>' },
             { cls: 'term-muted', text: '  git revert [-m 1] <hash>   — commitni teskari qilish' },
@@ -792,12 +792,17 @@
         case 'rebase': {
           if (args.includes('--abort')) return { lines: this.abortOp('rebase') };
           if (args.includes('--continue')) return { lines: this.continueOp('rebase') };
-          const target = args[1];
+          const [, target, branch, ...extra] = args;
           const ontoId = target && this.branchTip(target);
           if (!ontoId) {
             return { lines: [{ cls: 'term-err', text: `fatal: invalid upstream '${target || ''}'` }] };
           }
-          return { lines: this.startRebase(ontoId, { target }) };
+          const option = args.slice(2).find(a => a.startsWith('-'));
+          if (option) {
+            return { lines: [{ cls: 'term-err', text: `error: simulyatorda "git rebase ${option}" opsiyasi qo‘llab-quvvatlanmaydi.` }] };
+          }
+          if (extra.length) return { lines: [{ cls: 'term-err', text: 'usage: git rebase <asos> [<branch>]' }] };
+          return { lines: branch === undefined ? this.startRebase(ontoId, { target }) : this.rebaseOther(ontoId, target, branch) };
         }
 
         case 'clone':
@@ -1773,21 +1778,38 @@
       return [{ cls: 'term-ok', text: `Merge made by the 'ort' strategy: '${source}' → '${this.detached ? 'HEAD' : this.head}' (${id})` }];
     }
 
-    // upstreamId dan keyingi o‘z commitlarimiz ontoId ustiga ko‘chiriladi
-    startRebase(ontoId, { target, upstreamId = ontoId, action = 'rebase' }) {
-      const curId = this.getHeadCommitId();
+    // "git rebase main x": x ga o‘tib, uni main ustiga ko‘chiradi. x branch bo‘lmasa (tag, hash) HEAD detached bo‘ladi
+    rebaseOther(ontoId, target, name) {
+      const branch = Object.hasOwn(this.branches, name) ? name : null;
+      const commit = branch ? this.getCommit(this.branches[branch]) : this.resolveRev(name);
+      if (!commit) return [{ cls: 'term-err', text: `fatal: no such branch/commit '${name}'` }];
+      const holder = branch && this.branchHolder(branch);
+      if (holder) return this.branchInUseError(branch, holder);
+      return this.startRebase(ontoId, { target, other: { name, branch, id: commit.id } });
+    }
+
+    // Saqlanmagan o‘zgarish bo‘lsa rebase boshlanmaydi. null — to‘siq yo‘q
+    rebaseBlocked() {
+      if (!this.staged.size && !this.getModifiedFiles().some(m => m.status === 'modified')) return null;
+      return [
+        { cls: 'term-err', text: 'error: cannot rebase: You have unstaged or uncommitted changes.' },
+        { cls: 'term-err', text: 'error: Please commit or stash them.' }
+      ];
+    }
+
+    // upstreamId dan keyingi o‘z commitlarimiz ontoId ustiga ko‘chiriladi.
+    // other: joriy branch o‘rniga ko‘chiriladigan { name, branch, id }
+    startRebase(ontoId, { target, upstreamId = ontoId, action = 'rebase', other = null }) {
+      const curId = other ? other.id : this.getHeadCommitId();
+      const blocked = this.rebaseBlocked();
+      if (other && blocked) return blocked;
       const upstream = this.ancestors(upstreamId);
       const mine = this.ancestors(curId);
       const own = this.commits.filter(c => mine.has(c.id) && !upstream.has(c.id));
       if (upstreamId === ontoId && mine.has(ontoId) && !own.some(c => c.parents.length > 1)) {
-        return [{ cls: 'term-muted', text: 'Current branch is up to date.' }];
+        return other ? this.switchUpToDate(other) : [{ cls: 'term-muted', text: 'Current branch is up to date.' }];
       }
-      if (this.staged.size || this.getModifiedFiles().some(m => m.status === 'modified')) {
-        return [
-          { cls: 'term-err', text: 'error: cannot rebase: You have unstaged or uncommitted changes.' },
-          { cls: 'term-err', text: 'error: Please commit or stash them.' }
-        ];
-      }
+      if (blocked) return blocked;
       const onto = this.getCommit(ontoId);
       const dirty = this.findOverwritten(onto.snapshot);
       if (dirty.length) return this.overwriteError('rebase', dirty);
@@ -1799,7 +1821,7 @@
       this.op = {
         type: 'rebase',
         action,
-        branch: this.detached ? null : this.head,
+        branch: other ? other.branch : (this.detached ? null : this.head),
         target,
         lane: onto.lane,
         origHead: curId,
@@ -1813,6 +1835,19 @@
       this.detached = true;
       this.reflog.unshift({ head: ontoId, action: `${action} (start): checkout ${target}` });
       return this.replayRebase();
+    }
+
+    // Ko‘chiradigan commit yo‘q: git baribir so‘ralgan branchga o‘tadi
+    switchUpToDate({ name, branch, id }) {
+      const { snapshot } = this.getCommit(id);
+      const dirty = this.findOverwritten(snapshot);
+      if (dirty.length) return this.overwriteError('checkout', dirty);
+      const moved = this.detached || this.head !== branch;
+      this.moveTree(snapshot);
+      this.head = branch || id;
+      this.detached = !branch;
+      if (moved) this.reflog.unshift({ head: id, action: `checkout: moving to ${name}` });
+      return [{ cls: 'term-muted', text: `Current branch ${name} is up to date.` }];
     }
 
     // ---------- Serverlar, remotelar va papkalar ----------
@@ -3011,7 +3046,14 @@
       this.op.conflicts = new Set(names);
       return [
         ...res.conflicts.map(c => ({ cls: 'term-err', text: `CONFLICT (${c.kind}): Merge conflict in ${c.file}` })),
-        ...res.conflicts.flatMap(c => String(this.files[c.file]).split('\n').map(text => ({ cls: 'term-warn', text: `    ${text}` }))),
+        ...res.conflicts.flatMap(({ file }) => {
+          // HEAD dagi matn o‘zgarmagani uchun git o‘chirib qo‘yilgan faylni ishchi papkaga qaytarmaydi
+          const missing = !Object.hasOwn(this.files, file);
+          return [
+            ...(missing ? [{ cls: 'term-muted', text: `${file} ishchi papkada o‘chirilgan. HEAD dagi matni:` }] : []),
+            ...(missing ? res.snapshot : this.files)[file].split('\n').map(text => ({ cls: 'term-warn', text: `    ${text}` }))
+          ];
+        }),
         { cls: 'term-muted', text: `Hal qilish: echo "matn" > ${names[0]} → git add ${names[0]} → git ${this.op.type} --continue` },
         { cls: 'term-muted', text: `Bekor qilish: git ${this.op.type} --abort` }
       ];
