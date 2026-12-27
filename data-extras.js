@@ -189,7 +189,7 @@ window.GIT_MISSIONS = [
     title: '1. Birinchi yangi commit',
     desc: 'Fayl yarating, stage qiling va yangi commit yozing.',
     hint: 'touch app.js → git add . → git commit -m "feat: app"',
-    check: (state) => state.commits.length >= 2
+    check: (state) => state.commits.filter(c => !c.remote).length >= 2 // hamkasb va pull yaratgan commitlar hisobga olinmaydi
   },
   {
     id: 'm-branch',
@@ -203,14 +203,14 @@ window.GIT_MISSIONS = [
     title: '3. Branchda commit',
     desc: 'Yangi branchda turib kamida 1 ta commit yarating.',
     hint: 'touch login.js → git add . → git commit -m "feat: login"',
-    check: (state) => state.commits.some(c => c.branch !== 'main' && c.id !== state.commits[0]?.id)
+    check: (state) => state.commits.some(c => !c.remote && c.branch !== 'main' && c.id !== state.commits[0]?.id)
   },
   {
     id: 'm-merge',
     title: '4. Merge amaliyoti',
     desc: 'main branchga qaytib feature branchni merge qiling.',
     hint: 'git switch main → git merge feat/login',
-    check: (state) => state.commits.some(c => c.parents && c.parents.length >= 2)
+    check: (state) => state.commits.some(c => !c.remote && c.parents && c.parents.length >= 2)
       || state.reflog.some(r => /^merge .*: Fast-forward$/.test(r.action))
   },
   {

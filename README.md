@@ -37,9 +37,12 @@ Qo'llab-quvvatlanadigan buyruqlar:
 | Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `commit` |
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
 | Bekor qilish | `git reset`, `revert`, `stash` |
+| Remote | `git fetch`, `pull`, `push`, `teammate` |
 | Tarix | `git log`, `reflog`, `tag`, `bisect` |
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
+
+`origin` serveri ham simulyatsiya qilingan: u brauzer ichida turadi va internetga hech narsa yuborilmaydi. `teammate [fayl] ["matn"] [--branch nom]` Git buyrug'i emas, u hamkasb nomidan to'g'ridan-to'g'ri `origin` ga commit yozadi. Shundan keyin `git fetch`, `git pull` va rad etilgan `git push` ni sinab ko'rish mumkin.
 
 Haqiqiy Git'dan farqlari:
 
@@ -47,7 +50,6 @@ Haqiqiy Git'dan farqlari:
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
 - `git bisect run` haqiqiy testni (masalan, `npm test`) ishga tushirmaydi. Shart fayl bo'yicha yoziladi: `git bisect run test ! -f bug.js` yoki `git bisect run grep -q "matn" app.js`.
-- `push`, `pull` va `fetch` darslarda tushuntiriladi, lekin simulyatorda ishlamaydi.
 
 ## Loyiha tuzilishi
 

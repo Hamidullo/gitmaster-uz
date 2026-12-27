@@ -58,6 +58,11 @@
           time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' })
         }
       ];
+      // Bitta tayyor remote: origin. Serverdagi yangi commitlar fetch qilinmaguncha this.commits ga tushmaydi
+      this.remote = { url: 'github.com:loyiha/app', branches: { main: rootId }, tags: {}, commits: [] };
+      this.tracking = { 'origin/main': rootId };
+      this.trackingLog = { 'origin/main': [rootId] }; // tracking ref turgan joylar (pull --rebase uchun)
+      this.upstream = { main: 'main' }; // lokal branch -> origin dagi branch
       this.history = [];
     }
 
@@ -70,7 +75,7 @@
     }
 
     getBranchColor(name) {
-      if (!this.branchColors[name]) {
+      if (!Object.hasOwn(this.branchColors, name)) {
         const idx = Object.keys(this.branchColors).length % BRANCH_COLORS.length;
         this.branchColors[name] = BRANCH_COLORS[idx];
       }
@@ -111,6 +116,7 @@
             { cls: 'term-muted', text: '  git restore [--staged] <f> — o‘zgarish/stagingni bekor qilish' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
             { cls: 'term-muted', text: '  git branch [nom | -d nom]  — branch ro‘yxati / yaratish / o‘chirish' },
+            { cls: 'term-muted', text: '  git branch -r | -a         — origin dagi / barcha branchlar' },
             { cls: 'term-muted', text: '  git switch [-c] <branch>   — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git checkout [-b] <branch> — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
@@ -122,7 +128,12 @@
             { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
             { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
             { cls: 'term-muted', text: '  git tag <nom>              — tag qo‘yish' },
-            { cls: 'term-muted', text: '  git log [--oneline]        — tarixni ko‘rish' },
+            { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
+            { cls: 'term-muted', text: '  git fetch [origin] [branch] [--prune] — origin dagi yangiliklarni olish' },
+            { cls: 'term-muted', text: '  git pull [--rebase|--no-rebase|--ff-only] — fetch + joriy branchga qo‘shish' },
+            { cls: 'term-muted', text: '  git push [-u] [origin] [branch] — commitlarni origin ga yuborish' },
+            { cls: 'term-muted', text: '  git push --force-with-lease | --delete <branch> | --tags' },
+            { cls: 'term-muted', text: '  git log [--oneline] [A..B] — tarixni ko‘rish' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
             { cls: 'term-muted', text: '  clear                      — terminalni tozalash' }
           ]
@@ -157,6 +168,10 @@
         return { lines: [{ cls: 'term-ok', text: `"${content}" → ${file} ga yozildi` }] };
       }
 
+      if (/^teammate(\s|$)/.test(input)) {
+        return { lines: this.teammateCommit(this.tokenize(input).slice(1)) };
+      }
+
       if (!input.startsWith('git')) {
         return {
           lines: [{ cls: 'term-err', text: `Noma’lum buyruq: "${input}". Yordam uchun "help" yozing.` }]
@@ -178,6 +193,7 @@
         case 'status': {
           const lines = [{ cls: '', text: `On branch ${this.detached ? `(HEAD detached at ${this.head.slice(0, 7)})` : this.head}` }];
           const stagedList = [...this.staged];
+          lines.push(...this.upstreamStatus());
           const conflicts = this.op ? [...this.op.conflicts] : [];
           const mods = this.getModifiedFiles().filter(m => !this.staged.has(m.file) && !conflicts.includes(m.file));
 
@@ -296,15 +312,19 @@
           if (this.staged.size === 0 && !isMerge && !args.includes('--allow-empty')) {
             return { lines: [{ cls: 'term-warn', text: 'Hech narsa stage qilinmagan. Avval "git add ." qiling.' }] };
           }
+          if (this.op && this.op.type === 'rebase') this.op.remote = false; // --continue emas, foydalanuvchining o‘z commiti
           return { lines: [this.commitStaged(msg)] };
         }
 
         case 'branch': {
+          const remoteRefs = Object.keys(this.tracking).sort();
+          if (args[1] === '-r') return { lines: remoteRefs.map(r => ({ cls: 'term-muted', text: `  ${r}` })) };
           if (args.length === 1 || args[1] === '-a' || args[1] === '-l') {
             const lines = Object.keys(this.branches).map(b => ({
               cls: b === this.head && !this.detached ? 'term-ok' : '',
               text: `${b === this.head && !this.detached ? '* ' : '  '}${b}`
             }));
+            if (args[1] === '-a') lines.push(...remoteRefs.map(r => ({ cls: 'term-muted', text: `  remotes/${r}` })));
             return { lines };
           }
           if (args[1] === '-d' || args[1] === '-D') {
@@ -321,6 +341,7 @@
               return { lines: [{ cls: 'term-err', text: `error: Cannot delete branch '${target}': ${usedBy} davom etmoqda.` }] };
             }
             delete this.branches[target];
+            delete this.upstream[target];
             return { lines: [{ cls: 'term-warn', text: `Deleted branch ${target}.` }] };
           }
           const name = args[1];
@@ -368,7 +389,37 @@
             return { lines: [{ cls: 'term-ok', text: `Switched to branch '${target}'` }] };
           }
 
-          const commitMatch = this.getCommit(target);
+          // Lokalda yo‘q, lekin origin da bor branch: lokal nusxasi yaratiladi va unga bog‘lanadi
+          const ref = `origin/${target}`;
+          if (Object.hasOwn(this.tracking, ref)) {
+            const { id, snapshot } = this.getCommit(this.tracking[ref]);
+            const dirty = this.findOverwritten(snapshot);
+            if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
+            this.moveTree(snapshot);
+            this.branches[target] = id;
+            this.upstream[target] = target;
+            this.getBranchColor(target);
+            this.head = target;
+            this.detached = false;
+            this.reflog.unshift({ head: id, action: `checkout: moving to ${target}` });
+            return {
+              lines: [
+                { cls: 'term-muted', text: `branch '${target}' set up to track '${ref}'.` },
+                { cls: 'term-ok', text: `Switched to a new branch '${target}'` }
+              ]
+            };
+          }
+          const isTracking = Object.hasOwn(this.tracking, target);
+          if (isTracking && sub === 'switch') {
+            return {
+              lines: [
+                { cls: 'term-err', text: `fatal: a branch is expected, got remote branch '${target}'` },
+                { cls: 'term-muted', text: `Lokal branch ochish: git switch ${target.slice('origin/'.length)}` }
+              ]
+            };
+          }
+
+          const commitMatch = this.getCommit(isTracking ? this.tracking[target] : target);
           if (commitMatch) {
             const dirty = this.findOverwritten(commitMatch.snapshot);
             if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
@@ -391,99 +442,39 @@
           if (args.includes('--abort')) return { lines: this.abortOp('merge') };
           if (args.includes('--continue')) return { lines: this.continueOp('merge') };
           const source = args.find((a, i) => i > 0 && !a.startsWith('-'));
-          if (!source || !Object.hasOwn(this.branches, source)) {
+          const srcId = source && this.branchTip(source);
+          if (!srcId) {
             return { lines: [{ cls: 'term-err', text: `merge: '${source || ''}' — branch topilmadi.` }] };
           }
-          const curId = this.getHeadCommitId();
-          const srcId = this.branches[source];
-          if (this.isAncestor(srcId, curId)) {
-            return { lines: [{ cls: 'term-muted', text: 'Already up to date.' }] };
-          }
-          const cur = this.getCommit(curId);
-          const src = this.getCommit(srcId);
-
-          // Fast-forward: tarix ajralmagan, faqat pointer suriladi
-          if (this.isAncestor(curId, srcId) && !args.includes('--no-ff')) {
-            const dirty = this.findOverwritten(src.snapshot);
-            if (dirty.length) return { lines: this.overwriteError('merge', dirty) };
-            this.moveTree(src.snapshot);
-            this.moveHead(srcId);
-            this.reflog.unshift({ head: srcId, action: `merge ${source}: Fast-forward` });
-            return {
-              lines: [
-                { cls: 'term-muted', text: `Updating ${curId}..${srcId}` },
-                { cls: 'term-ok', text: 'Fast-forward' }
-              ]
-            };
-          }
-
-          if (args.includes('--ff-only')) {
-            return { lines: [{ cls: 'term-err', text: 'fatal: Not possible to fast-forward, aborting.' }] };
-          }
-
-          const base = this.getCommit(this.mergeBase(curId, srcId));
-          const res = this.mergeSnapshots(base.snapshot, cur.snapshot, src.snapshot, source);
-          const dirty = this.staged.size ? [...this.staged] : this.findOverwritten(res.snapshot);
-          if (dirty.length) return { lines: this.overwriteError('merge', dirty) };
-
-          const message = `Merge branch '${source}' into ${this.detached ? 'HEAD' : this.head}`;
-          if (res.conflicts.length) {
-            this.op = { type: 'merge', message, parents: [curId, srcId], conflicts: new Set() };
-            return { lines: this.pauseOnConflict(res) };
-          }
-          const id = this.addCommit(message, [curId, srcId], res.snapshot);
-          this.reflog.unshift({ head: id, action: `merge ${source}: Merge made` });
-          return { lines: [{ cls: 'term-ok', text: `Merge made by the 'ort' strategy: '${source}' → '${this.detached ? 'HEAD' : this.head}' (${id})` }] };
+          const message = Object.hasOwn(this.branches, source)
+            ? `Merge branch '${source}' into ${this.detached ? 'HEAD' : this.head}`
+            : `Merge remote-tracking branch '${source}'${this.mergeInto()}`;
+          return {
+            lines: this.mergeCommit(srcId, {
+              source, message, action: `merge ${source}`, noFf: args.includes('--no-ff'), ffOnly: args.includes('--ff-only')
+            })
+          };
         }
 
         case 'rebase': {
           if (args.includes('--abort')) return { lines: this.abortOp('rebase') };
           if (args.includes('--continue')) return { lines: this.continueOp('rebase') };
           const target = args[1];
-          if (!target || !Object.hasOwn(this.branches, target)) {
+          const ontoId = target && this.branchTip(target);
+          if (!ontoId) {
             return { lines: [{ cls: 'term-err', text: `fatal: invalid upstream '${target || ''}'` }] };
           }
-          const curId = this.getHeadCommitId();
-          const ontoId = this.branches[target];
-          const upstream = this.ancestors(ontoId);
-          const mine = this.ancestors(curId);
-          const own = this.commits.filter(c => mine.has(c.id) && !upstream.has(c.id));
-          if (mine.has(ontoId) && !own.some(c => c.parents.length > 1)) {
-            return { lines: [{ cls: 'term-muted', text: 'Current branch is up to date.' }] };
-          }
-          if (this.staged.size || this.getModifiedFiles().some(m => m.status === 'modified')) {
-            return {
-              lines: [
-                { cls: 'term-err', text: 'error: cannot rebase: You have unstaged or uncommitted changes.' },
-                { cls: 'term-err', text: 'error: Please commit or stash them.' }
-              ]
-            };
-          }
-          const onto = this.getCommit(ontoId);
-          const dirty = this.findOverwritten(onto.snapshot);
-          if (dirty.length) return { lines: this.overwriteError('rebase', dirty) };
-
-          // Faqat shu branchdagi commitlar ko‘chiriladi (merge commitlar tashlab ketiladi, git kabi)
-          const applied = new Set(this.commits
-            .filter(c => upstream.has(c.id) && !mine.has(c.id) && c.parents.length < 2)
-            .map(c => this.patchKey(c)));
-          this.op = {
-            type: 'rebase',
-            branch: this.detached ? null : this.head,
-            target,
-            lane: onto.lane,
-            origHead: curId,
-            todo: own.filter(c => c.parents.length < 2),
-            applied,
-            message: null,
-            conflicts: new Set()
-          };
-          this.moveTree(onto.snapshot);
-          this.head = ontoId;
-          this.detached = true;
-          this.reflog.unshift({ head: ontoId, action: `rebase (start): checkout ${target}` });
-          return { lines: this.replayRebase() };
+          return { lines: this.startRebase(ontoId, { target }) };
         }
+
+        case 'fetch':
+          return { lines: this.fetchCommand(args.slice(1)) };
+
+        case 'pull':
+          return { lines: this.pullCommand(args.slice(1)) };
+
+        case 'push':
+          return { lines: this.pushCommand(args.slice(1)) };
 
         case 'stash': {
           const action = args[1] || 'push';
@@ -651,7 +642,11 @@
         }
 
         case 'log': {
-          const rev = [...this.commits].reverse();
+          const range = args.find((a, i) => i > 0 && !a.startsWith('-') && a.includes('..'));
+          const shown = range ? this.resolveRange(range) : this.commits;
+          if (!shown) return { lines: [{ cls: 'term-err', text: `fatal: ambiguous argument '${range}': unknown revision` }] };
+          if (!shown.length) return { lines: [{ cls: 'term-muted', text: `(${range} oralig‘ida commit yo‘q)` }] };
+          const rev = [...shown].reverse();
           const lines = rev.map(c => {
             const refs = Object.entries(this.branches)
               .filter(([, cid]) => cid === c.id)
@@ -659,7 +654,8 @@
             const tagRefs = Object.entries(this.tags)
               .filter(([, cid]) => cid === c.id)
               .map(([t]) => `tag: ${t}`);
-            const allRefs = [...refs, ...tagRefs];
+            const remoteRefs = Object.keys(this.tracking).filter(r => this.tracking[r] === c.id);
+            const allRefs = [...refs, ...tagRefs, ...remoteRefs];
             const refStr = allRefs.length ? ` (${allRefs.join(', ')})` : '';
             return { cls: '', text: `* ${c.id}${refStr} ${c.message}` };
           });
@@ -709,7 +705,7 @@
       return pid ? this.getCommit(pid) : null;
     }
 
-    // HEAD, HEAD~2, HEAD^, HEAD@{1}, branch, tag yoki hash -> commit (topilmasa null)
+    // HEAD, HEAD~2, HEAD^, HEAD@{1}, branch, tag, origin/branch yoki hash -> commit (topilmasa null)
     resolveRev(rev) {
       const [, name, suffix] = rev.match(/^(.+?)((?:[~^]\d*)*)$/) || [];
       if (!name) return null;
@@ -719,6 +715,7 @@
       else if (reflogMatch) id = this.reflog[Number(reflogMatch[1])]?.head;
       else if (Object.hasOwn(this.branches, name)) id = this.branches[name];
       else if (Object.hasOwn(this.tags, name)) id = this.tags[name];
+      else if (Object.hasOwn(this.tracking, name)) id = this.tracking[name];
       else if (/^[0-9a-f]{4,}$/.test(name)) id = name;
       let commit = (id && this.getCommit(id)) || null;
 
@@ -744,6 +741,12 @@
       const skip = this.ancestors(from.id);
       const wanted = this.ancestors(to.id);
       return this.commits.filter(c => wanted.has(c.id) && !skip.has(c.id));
+    }
+
+    // Lokal branch yoki origin/branch turgan commit
+    branchTip(name) {
+      if (Object.hasOwn(this.branches, name)) return this.branches[name];
+      return Object.hasOwn(this.tracking, name) ? this.tracking[name] : null;
     }
 
     // ---------- Snapshotlar va ishchi papka ----------
@@ -828,8 +831,9 @@
       else this.branches[this.head] = id;
     }
 
-    // Commit yaratadi, HEAD ni suradi va fayllarni moslaydi
-    addCommit(message, parents, snapshot) {
+    // Commit yaratadi, HEAD ni suradi va fayllarni moslaydi.
+    // remote: hamkasb commiti yoki pull yaratgan merge (missiyalar uni foydalanuvchi ishi deb hisoblamaydi)
+    addCommit(message, parents, snapshot, remote = Boolean(this.op && this.op.remote)) {
       const rebasing = this.op && this.op.type === 'rebase' ? this.op : null;
       const branch = (rebasing && rebasing.branch) || (this.detached ? 'detached' : this.head);
       const id = genHash(this.counter++);
@@ -840,7 +844,8 @@
         branch,
         lane: rebasing ? rebasing.lane : this.computeLane(branch),
         snapshot: { ...snapshot },
-        time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' })
+        time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' }),
+        ...(remote && { remote })
       });
       this.moveTree(snapshot);
       this.moveHead(id);
@@ -859,9 +864,615 @@
       this.staged.clear();
       if (type === 'merge' || type === 'revert') this.op = null;
       if (type === 'rebase' || type === 'cherry-pick') this.op.message = null;
+      if (type === 'rebase') this.op.remote = false;
       if (type === 'cherry-pick' && !this.op.todo.length) this.op = null;
       this.reflog.unshift({ head: id, action: `commit${type ? ` (${type})` : ''}: ${message}` });
       return { cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` };
+    }
+
+    // ---------- merge va rebase (pull ham shulardan foydalanadi) ----------
+
+    // Merge xabarining oxiri: git main ga qo‘shilayotganda "into main" yozmaydi
+    mergeInto() {
+      if (this.detached) return ' into HEAD';
+      return this.head === 'main' ? '' : ` into ${this.head}`;
+    }
+
+    mergeCommit(srcId, { source, message, action, noFf, ffOnly, remote = false }) {
+      const curId = this.getHeadCommitId();
+      if (this.isAncestor(srcId, curId)) return [{ cls: 'term-muted', text: 'Already up to date.' }];
+      const cur = this.getCommit(curId);
+      const src = this.getCommit(srcId);
+
+      // Fast-forward: tarix ajralmagan, faqat pointer suriladi
+      if (this.isAncestor(curId, srcId) && !noFf) {
+        const dirty = this.findOverwritten(src.snapshot);
+        if (dirty.length) return this.overwriteError('merge', dirty);
+        this.moveTree(src.snapshot);
+        this.moveHead(srcId);
+        this.reflog.unshift({ head: srcId, action: `${action}: Fast-forward` });
+        return [
+          { cls: 'term-muted', text: `Updating ${curId}..${srcId}` },
+          { cls: 'term-ok', text: 'Fast-forward' }
+        ];
+      }
+
+      if (ffOnly) return [{ cls: 'term-err', text: 'fatal: Not possible to fast-forward, aborting.' }];
+
+      const base = this.getCommit(this.mergeBase(curId, srcId));
+      const res = this.mergeSnapshots(base.snapshot, cur.snapshot, src.snapshot, source);
+      const dirty = this.staged.size ? [...this.staged] : this.findOverwritten(res.snapshot);
+      if (dirty.length) return this.overwriteError('merge', dirty);
+
+      if (res.conflicts.length) {
+        this.op = { type: 'merge', message, remote, parents: [curId, srcId], conflicts: new Set() };
+        return this.pauseOnConflict(res);
+      }
+      const id = this.addCommit(message, [curId, srcId], res.snapshot, remote);
+      this.reflog.unshift({ head: id, action: `${action}: Merge made` });
+      return [{ cls: 'term-ok', text: `Merge made by the 'ort' strategy: '${source}' → '${this.detached ? 'HEAD' : this.head}' (${id})` }];
+    }
+
+    // upstreamId dan keyingi o‘z commitlarimiz ontoId ustiga ko‘chiriladi
+    startRebase(ontoId, { target, upstreamId = ontoId, action = 'rebase' }) {
+      const curId = this.getHeadCommitId();
+      const upstream = this.ancestors(upstreamId);
+      const mine = this.ancestors(curId);
+      const own = this.commits.filter(c => mine.has(c.id) && !upstream.has(c.id));
+      if (upstreamId === ontoId && mine.has(ontoId) && !own.some(c => c.parents.length > 1)) {
+        return [{ cls: 'term-muted', text: 'Current branch is up to date.' }];
+      }
+      if (this.staged.size || this.getModifiedFiles().some(m => m.status === 'modified')) {
+        return [
+          { cls: 'term-err', text: 'error: cannot rebase: You have unstaged or uncommitted changes.' },
+          { cls: 'term-err', text: 'error: Please commit or stash them.' }
+        ];
+      }
+      const onto = this.getCommit(ontoId);
+      const dirty = this.findOverwritten(onto.snapshot);
+      if (dirty.length) return this.overwriteError('rebase', dirty);
+
+      // Faqat shu branchdagi commitlar ko‘chiriladi (merge commitlar tashlab ketiladi, git kabi)
+      const applied = new Set(this.commits
+        .filter(c => upstream.has(c.id) && !mine.has(c.id) && c.parents.length < 2)
+        .map(c => this.patchKey(c)));
+      this.op = {
+        type: 'rebase',
+        action,
+        branch: this.detached ? null : this.head,
+        target,
+        lane: onto.lane,
+        origHead: curId,
+        todo: own.filter(c => c.parents.length < 2),
+        applied,
+        message: null,
+        conflicts: new Set()
+      };
+      this.moveTree(onto.snapshot);
+      this.head = ontoId;
+      this.detached = true;
+      this.reflog.unshift({ head: ontoId, action: `${action} (start): checkout ${target}` });
+      return this.replayRebase();
+    }
+
+    // ---------- origin: teammate, fetch, pull, push ----------
+
+    isRefName(name) {
+      return /^(?![-/.])(?!.*(\.\.|\/\/|\/\.|@\{|\.lock(\/|$)))[^\s~^:?*[\\]+$/.test(name)
+        && !/[/.]$/.test(name) && !['HEAD', '@', '__proto__'].includes(name);
+    }
+
+    // Opsiya va nomlarni ajratadi. Notanish opsiya jim o‘tkazib yuborilmaydi
+    parseRemoteArgs(command, args, known) {
+      const opts = [];
+      const names = [];
+      for (const arg of args.flatMap(a => (/^-\w{2,}$/.test(a) ? [...a.slice(1)].map(ch => `-${ch}`) : [a]))) {
+        if (!arg.startsWith('-')) names.push(arg);
+        else if (Object.hasOwn(known, arg)) opts.push(known[arg]);
+        else {
+          return {
+            error: [
+              { cls: 'term-err', text: `error: simulyatorda "git ${command} ${arg}" opsiyasi qo‘llab-quvvatlanmaydi.` },
+              { cls: 'term-muted', text: `Mavjud opsiyalar: ${Object.keys(known).join(', ')}` }
+            ]
+          };
+        }
+      }
+      return { opts, names };
+    }
+
+    unknownRemoteError(name) {
+      return [
+        { cls: 'term-err', text: `fatal: '${name}' does not appear to be a git repository` },
+        { cls: 'term-err', text: 'fatal: Could not read from remote repository.' },
+        { cls: 'term-muted', text: 'Simulyatorda bitta remote bor: origin' }
+      ];
+    }
+
+    // Hamkasb o‘z kompyuteridan push qilgandek: faqat server o‘zgaradi
+    teammateCommit(args) {
+      const usage = [{ cls: 'term-err', text: 'Foydalanish: teammate [fayl] ["matn"] [--branch nom]' }];
+      const names = [];
+      let branch = 'main';
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--branch') branch = args[++i] || '';
+        else if (/^--?[a-z]\S*$/i.test(args[i])) return usage;
+        else names.push(args[i]);
+      }
+      if (names.length > 2) return usage;
+      if (!this.isRefName(branch)) return [{ cls: 'term-err', text: `fatal: '${branch}' is not a valid branch name` }, ...usage];
+
+      const { branches, commits } = this.remote;
+      const tipId = Object.hasOwn(branches, branch) ? branches[branch] : branches.main;
+      const all = [...this.commits, ...commits];
+      const { snapshot } = all.find(c => c.id === tipId);
+      let [file, text] = names;
+      if (file === '__proto__' || /\s/.test(file || '')) return usage;
+      for (let n = 1; !file; n++) {
+        const name = `hamkasb-${n}.js`;
+        if (!(name in this.files) && !all.some(c => name in c.snapshot)) file = name;
+      }
+      const exists = Object.hasOwn(snapshot, file);
+      if (text === undefined) text = exists ? `${snapshot[file].replace(/\n?$/, '\n')}// hamkasb yangiladi\n` : `// ${file}\n`;
+      if (exists && snapshot[file] === text) {
+        return [{ cls: 'term-muted', text: `nothing to commit: origin/${branch} dagi ${file} allaqachon shunday.` }];
+      }
+
+      const id = genHash(this.counter++);
+      const message = exists ? `fix: ${file} yangilandi` : `feat: ${file} qo‘shildi`;
+      commits.push({
+        id,
+        message,
+        parents: [tipId],
+        branch,
+        lane: branch === 'main' ? 0 : 1,
+        snapshot: { ...snapshot, [file]: text },
+        time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' }),
+        remote: true // foydalanuvchi emas, hamkasb yozgan
+      });
+      branches[branch] = id;
+      return [
+        { cls: 'term-ok', text: `Hamkasb origin dagi ${branch} branchiga commit yubordi: [${id}] ${message}` },
+        { cls: 'term-muted', text: branch === 'main' ? 'Ko‘rish: git fetch, qo‘shib olish: git pull' : `Olish: git fetch → git switch ${branch} (yoki shu branchda git pull)` }
+      ];
+    }
+
+    refRow(flag, summary, from, to, note = '') {
+      const text = ` ${flag} ${summary.padEnd(17)} ${from}${to ? ` -> ${to}` : ''}${note && ` (${note})`}`;
+      return { cls: flag === '!' ? 'term-err' : flag === '+' || flag === '-' ? 'term-warn' : 'term-ok', text };
+    }
+
+    updateRow(oldId, newId, from, to) {
+      return this.isAncestor(oldId, newId)
+        ? this.refRow(' ', `${oldId}..${newId}`, from, to)
+        : this.refRow('+', `${oldId}...${newId}`, from, to, 'forced update');
+    }
+
+    setTracking(ref, id) {
+      if (Object.hasOwn(this.tracking, ref) && this.tracking[ref] === id) return;
+      this.tracking[ref] = id;
+      (Object.hasOwn(this.trackingLog, ref) ? this.trackingLog[ref] : (this.trackingLog[ref] = [])).push(id);
+    }
+
+    dropTracking(ref) {
+      delete this.tracking[ref];
+      delete this.trackingLog[ref];
+    }
+
+    // Serverdagi commitlarni lokal bazaga ko‘chiradi, tartib saqlanadi: parent har doim oldin turadi
+    receiveCommits(tips) {
+      const { commits } = this.remote;
+      const wanted = new Set();
+      const queue = [...tips];
+      while (queue.length) {
+        const c = commits.find(x => x.id === queue[queue.length - 1]);
+        queue.pop();
+        if (!c || wanted.has(c.id)) continue;
+        wanted.add(c.id);
+        queue.push(...c.parents);
+      }
+      this.commits.push(...commits.filter(c => wanted.has(c.id)));
+      this.remote.commits = commits.filter(c => !wanted.has(c.id));
+    }
+
+    // Faqat tracking reflar va commitlar yangilanadi. names bo‘sh bo‘lsa, barcha branchlar olinadi
+    fetchFrom(remoteName, names, prune) {
+      if (remoteName !== undefined && remoteName !== 'origin') return { error: this.unknownRemoteError(remoteName) };
+      const { url, branches, tags } = this.remote;
+      const special = names.find(n => /^\+|:/.test(n) || n === 'HEAD' || (!Object.hasOwn(branches, n) && Object.hasOwn(tags, n)));
+      if (special) {
+        return { error: [{ cls: 'term-err', text: `error: simulyatorda fetch va pull faqat branch nomini qabul qiladi: '${special}'` }] };
+      }
+      const missing = names.find(n => !Object.hasOwn(branches, n));
+      if (missing !== undefined) return { error: [{ cls: 'term-err', text: `fatal: couldn't find remote ref ${missing}` }] };
+
+      const rows = [];
+      if (prune && !names.length) {
+        for (const ref of Object.keys(this.tracking).sort()) {
+          if (Object.hasOwn(branches, ref.slice('origin/'.length))) continue;
+          this.dropTracking(ref);
+          rows.push(this.refRow('-', '[deleted]', '(none)    ', ref));
+        }
+      }
+      const targets = names.length ? [...new Set(names)] : Object.keys(branches).sort();
+      this.receiveCommits(targets.map(b => branches[b]));
+      if (names.length) rows.push(...targets.map(b => this.refRow('*', 'branch', b.padEnd(10), 'FETCH_HEAD')));
+      for (const b of targets) {
+        const ref = `origin/${b}`;
+        const old = Object.hasOwn(this.tracking, ref) ? this.tracking[ref] : null;
+        if (old === branches[b]) continue;
+        rows.push(old ? this.updateRow(old, branches[b], b.padEnd(10), ref) : this.refRow('*', '[new branch]', b.padEnd(10), ref));
+        this.setTracking(ref, branches[b]);
+      }
+      return { lines: rows.length ? [{ cls: '', text: `From ${url}` }, ...rows] : [] };
+    }
+
+    fetchCommand(args) {
+      const { error, opts, names } = this.parseRemoteArgs('fetch', args, { '--prune': 'prune', '-p': 'prune', '--all': 'all' });
+      if (error) return error;
+      if (opts.includes('all') && names.length) {
+        return [{ cls: 'term-err', text: 'fatal: fetch --all does not take a repository argument' }];
+      }
+      const res = this.fetchFrom(names[0], names.slice(1), opts.includes('prune'));
+      if (res.error) return res.error;
+      return res.lines.length ? res.lines : [{ cls: 'term-muted', text: 'Yangilik yo‘q: origin dagi hamma narsa sizda bor.' }];
+    }
+
+    // git merge-base --fork-point: origin da keyin tashlab yuborilgan commitlar pull --rebase da qayta ko‘chirilmasligi uchun
+    forkPoint(ref) {
+      if (!Object.hasOwn(this.trackingLog, ref)) return null;
+      const log = this.trackingLog[ref];
+      const seen = new Set(log.flatMap(id => [...this.ancestors(id)]));
+      const common = [...this.ancestors(this.getHeadCommitId())].filter(id => seen.has(id));
+      const inner = new Set(common.flatMap(id => this.getCommit(id).parents));
+      const tips = common.filter(id => !inner.has(id));
+      return tips.length === 1 && log.includes(tips[0]) ? tips[0] : null;
+    }
+
+    pullCommand(args) {
+      const { error, opts, names } = this.parseRemoteArgs('pull', args, {
+        '--rebase': 'rebase', '-r': 'rebase', '--no-rebase': 'merge', '--ff-only': 'ff-only', '--no-ff': 'no-ff'
+      });
+      if (error) return error;
+      if (names.length > 2) return [{ cls: 'term-err', text: 'error: simulyatorda bir vaqtda faqat bitta branchni pull qilish mumkin.' }];
+      const strategy = opts.filter(o => o === 'rebase' || o === 'merge').pop();
+      const ff = opts.filter(o => o === 'ff-only' || o === 'no-ff').pop();
+      if (this.op && this.op.conflicts.size) {
+        return [
+          { cls: 'term-err', text: 'error: Pulling is not possible because you have unmerged files.' },
+          { cls: 'term-err', text: 'fatal: Exiting because of an unresolved conflict.' },
+          ...this.unmergedError().slice(1)
+        ];
+      }
+      if (this.op && this.op.type === 'merge') {
+        return [
+          { cls: 'term-err', text: 'error: You have not concluded your merge (MERGE_HEAD exists).' },
+          { cls: 'term-err', text: 'fatal: Exiting because of unfinished merge.' },
+          { cls: 'term-muted', text: 'Avval "git merge --continue" yoki "git merge --abort" qiling.' }
+        ];
+      }
+      if (strategy === 'rebase') {
+        const unstaged = this.getModifiedFiles().some(m => m.status === 'modified' && !this.staged.has(m.file));
+        if (unstaged || this.staged.size) {
+          return [
+            { cls: 'term-err', text: `error: cannot pull with rebase: ${unstaged ? 'You have unstaged changes.' : 'Your index contains uncommitted changes.'}` },
+            { cls: 'term-err', text: 'error: Please commit or stash them.' }
+          ];
+        }
+      }
+
+      const tracked = !this.detached && Object.hasOwn(this.upstream, this.head) ? this.upstream[this.head] : null;
+      const from = names[1] ?? tracked;
+      const fork = strategy === 'rebase' && !this.detached && from ? this.forkPoint(`origin/${from}`) : null;
+      const fetched = this.fetchFrom(names[0], names.slice(1), false);
+      if (fetched.error) return fetched.error;
+      const { url, branches } = this.remote;
+      if (!from) return [...fetched.lines, ...this.noPullSource(names[0])];
+      if (!Object.hasOwn(branches, from)) {
+        return [
+          ...fetched.lines,
+          { cls: 'term-err', text: `Your configuration specifies to merge with the ref 'refs/heads/${from}'` },
+          { cls: 'term-err', text: 'from the remote, but no such ref was fetched.' },
+          { cls: 'term-muted', text: `Serverda '${from}' branchi yo‘q (o‘chirilgan). Qayta yuborish: git push origin ${this.head}` }
+        ];
+      }
+      if (this.op) return [...fetched.lines, ...this.pausedOpError()];
+
+      const curId = this.getHeadCommitId();
+      const srcId = branches[from];
+      const canFf = curId !== srcId && this.isAncestor(curId, srcId);
+      const divergent = !canFf && !this.isAncestor(srcId, curId);
+      const action = ['pull', ...args].join(' ');
+      if (divergent && ff === 'ff-only') {
+        return [
+          ...fetched.lines,
+          { cls: 'term-err', text: 'fatal: Not possible to fast-forward, aborting.' },
+          { cls: 'term-muted', text: 'Tarix ajralgan. Qo‘shish: git pull --no-rebase yoki git pull --rebase' }
+        ];
+      }
+      if (divergent && !strategy && !ff) {
+        return [
+          ...fetched.lines,
+          { cls: 'term-err', text: 'fatal: Need to specify how to reconcile divergent branches.' },
+          { cls: 'term-muted', text: 'Sizda ham, origin da ham yangi commitlar bor. Usulni tanlang:' },
+          { cls: 'term-muted', text: '  git pull --no-rebase   — merge commit yaratiladi' },
+          { cls: 'term-muted', text: '  git pull --rebase      — commitlaringiz origin dagilar ustiga ko‘chiriladi' },
+          { cls: 'term-muted', text: '  git pull --ff-only     — faqat fast-forward, ajralgan bo‘lsa rad etiladi' }
+        ];
+      }
+      if (strategy === 'rebase' && ff !== 'ff-only' && !canFf) {
+        const upstreamId = fork && !this.isAncestor(fork, srcId) ? fork : srcId;
+        return [...fetched.lines, ...this.startRebase(srcId, { target: srcId, upstreamId, action })];
+      }
+      return [
+        ...fetched.lines,
+        ...this.mergeCommit(srcId, {
+          source: `origin/${from}`,
+          message: `Merge branch '${from}' of ${url}${this.mergeInto()}`,
+          action,
+          remote: true,
+          noFf: ff === 'no-ff' && strategy !== 'rebase'
+        })
+      ];
+    }
+
+    noPullSource(remoteName) {
+      if (this.detached) {
+        return [
+          { cls: 'term-err', text: 'You are not currently on a branch.' },
+          { cls: 'term-err', text: 'Please specify which branch you want to merge with.' },
+          { cls: 'term-muted', text: this.op
+            ? `Avval "git ${this.op.type} --continue" yoki "git ${this.op.type} --abort" qiling.`
+            : 'Avval branchga o‘ting: git switch main' }
+        ];
+      }
+      return [
+        ...(remoteName
+          ? [
+              { cls: 'term-err', text: `You asked to pull from the remote '${remoteName}', but did not specify a branch.` }
+            ]
+          : [
+              { cls: 'term-err', text: 'There is no tracking information for the current branch.' },
+              { cls: 'term-err', text: 'Please specify which branch you want to merge with.' }
+            ]),
+        { cls: 'term-muted', text: 'Branchni ko‘rsating: git pull origin <branch>' },
+        { cls: 'term-muted', text: `yoki shu branchni origin ga bog‘lang: git push -u origin ${this.head}` }
+      ];
+    }
+
+    pushCommand(args) {
+      const { error, opts, names } = this.parseRemoteArgs('push', args, {
+        '-u': 'upstream', '--set-upstream': 'upstream', '-f': 'force', '--force': 'force',
+        '--force-with-lease': 'lease', '-d': 'delete', '--delete': 'delete', '--tags': 'tags'
+      });
+      if (error) return error;
+      const has = o => opts.includes(o);
+      if (has('delete') && has('tags')) return [{ cls: 'term-err', text: "fatal: options '--delete' and '--tags' cannot be used together" }];
+      if (has('delete') && names.length < 2) return [{ cls: 'term-err', text: "fatal: --delete doesn't make sense without any refs" }];
+      if (names.length && names[0] !== 'origin') return this.unknownRemoteError(names[0]);
+
+      let specs = [];
+      for (let i = 1; i < names.length; i++) specs.push(names[i] === 'tag' && names[i + 1] ? `refs/tags/${names[++i]}` : names[i]);
+      if (has('delete')) {
+        if (specs.some(r => r.includes(':'))) return [{ cls: 'term-err', text: 'fatal: --delete only accepts plain target ref names' }];
+        specs = specs.map(r => `:${r}`);
+      }
+      if (!specs.length && !has('tags')) {
+        const refused = this.checkSimplePush();
+        if (refused) return refused;
+        specs = [`refs/heads/${this.head}`];
+      }
+
+      // Avval barcha reflar aniqlanadi: bittasi noto‘g‘ri bo‘lsa, hech narsa yuborilmaydi
+      const failed = { cls: 'term-err', text: `error: failed to push some refs to '${this.remote.url}'` };
+      const updates = new Map();
+      const errors = [];
+      for (const spec of specs) {
+        const update = this.parseRefspec(spec);
+        if (update.fatal) return update.fatal;
+        const key = `refs/${update.kind}/${update.dst}`;
+        if (update.error) errors.push(...update.error);
+        else if (updates.has(key)) errors.push({ cls: 'term-err', text: `error: dst ref ${key} receives from more than one src` });
+        else updates.set(key, update);
+      }
+      if (errors.length) return [...errors, failed];
+      if (has('tags')) {
+        for (const t of Object.keys(this.tags).sort()) {
+          const key = `refs/tags/${t}`;
+          if (updates.has(key)) continue;
+          const update = this.parseRefspec(key);
+          if (update.fatal) return update.fatal; // tag nomi yaroqsiz
+          updates.set(key, update);
+        }
+      }
+
+      const done = [];
+      const rejected = [];
+      const hints = new Set();
+      const linked = [];
+      for (const u of updates.values()) {
+        const reason = this.checkPush(u, has('lease'), has('force') || u.force);
+        const from = u.id ? u.label : u.dst;
+        const to = u.id ? u.dst : '';
+        if (reason) {
+          rejected.push(this.refRow('!', reason.remote ? '[remote rejected]' : '[rejected]', from, to, reason.text));
+          hints.add(reason.hint);
+          continue;
+        }
+        const refs = this.remote[u.kind === 'heads' ? 'branches' : 'tags'];
+        const old = Object.hasOwn(refs, u.dst) ? refs[u.dst] : null;
+        const ref = `origin/${u.dst}`;
+        if (!u.id) {
+          delete refs[u.dst];
+          if (u.kind === 'heads') this.dropTracking(ref);
+          done.push(this.refRow('-', '[deleted]', from));
+          continue;
+        }
+        if (!old) done.push(this.refRow('*', u.kind === 'heads' ? '[new branch]' : '[new tag]', from, to));
+        else if (old !== u.id) {
+          // Eski commit lokalda bo‘lmasa yoki tag ko‘chirilsa — bu majburiy almashtirish
+          const known = u.kind === 'heads' && this.commits.some(c => c.id === old);
+          done.push(known ? this.updateRow(old, u.id, from, to) : this.refRow('+', `${old}...${u.id}`, from, to, 'forced update'));
+        }
+        refs[u.dst] = u.id;
+        if (u.kind !== 'heads') continue;
+        this.setTracking(ref, u.id);
+        if (has('upstream') && u.srcBranch) {
+          this.upstream[u.srcBranch] = u.dst;
+          linked.push({ cls: 'term-muted', text: `branch '${u.srcBranch}' set up to track '${ref}'.` });
+        }
+      }
+      if (!done.length && !rejected.length) return [...linked, { cls: 'term-muted', text: 'Everything up-to-date' }];
+      return [
+        { cls: '', text: `To ${this.remote.url}` },
+        ...done,
+        ...rejected,
+        ...linked,
+        ...(rejected.length ? [failed] : []),
+        ...[...hints].map(text => ({ cls: 'term-muted', text }))
+      ];
+    }
+
+    // Refspec berilmagan push (push.default = simple): faqat bir xil nomli upstreamga yuboriladi
+    checkSimplePush() {
+      if (this.detached) {
+        return [
+          { cls: 'term-err', text: 'fatal: You are not currently on a branch.' },
+          { cls: 'term-muted', text: 'Mavjud branchga yuborish: git push origin HEAD:<branch>' }
+        ];
+      }
+      if (!Object.hasOwn(this.upstream, this.head)) {
+        return [
+          { cls: 'term-err', text: `fatal: The current branch ${this.head} has no upstream branch.` },
+          { cls: 'term-muted', text: `Yuborish va origin ga bog‘lash: git push -u origin ${this.head}` }
+        ];
+      }
+      if (this.upstream[this.head] !== this.head) {
+        return [
+          { cls: 'term-err', text: 'fatal: The upstream branch of your current branch does not match' },
+          { cls: 'term-err', text: 'the name of your current branch.' },
+          { cls: 'term-muted', text: `Upstreamga yuborish: git push origin HEAD:${this.upstream[this.head]}` },
+          { cls: 'term-muted', text: 'O‘z nomi bilan yuborish: git push origin HEAD' }
+        ];
+      }
+      return null;
+    }
+
+    // "[+]src[:dst]" yoki ":dst" -> { id, src, label, srcBranch, kind: 'heads' | 'tags', dst, force }. id = null — o‘chirish
+    parseRefspec(spec) {
+      const force = spec.startsWith('+');
+      const parts = (force ? spec.slice(1) : spec).split(':');
+      const [src, dst] = parts;
+      const invalid = { fatal: [{ cls: 'term-err', text: `fatal: invalid refspec '${spec}'` }] };
+      if (parts.join('') === '' && parts.length === 2) {
+        return { fatal: [{ cls: 'term-err', text: `error: simulyatorda "${spec}" (matching) refspec qo‘llab-quvvatlanmaydi.` }] };
+      }
+      if (parts.length > 2 || (!src && !dst) || dst === '') return invalid;
+      const { branches, tags } = this.remote;
+      const full = dst && dst.match(/^refs\/(heads|tags)\/(.+)$/);
+      const name = full ? full[2] : dst;
+      if (dst && !this.isRefName(name)) return invalid;
+      const kinds = full ? [full[1]] : ['heads', 'tags'];
+      const onServer = dst ? kinds.filter(k => Object.hasOwn(k === 'heads' ? branches : tags, name)) : [];
+      if (onServer.length > 1) return { error: [{ cls: 'term-err', text: `error: dst refspec ${dst} matches more than one` }] };
+
+      if (!src) {
+        if (!onServer.length) return { error: [{ cls: 'term-err', text: `error: unable to delete '${dst}': remote ref does not exist` }] };
+        return { id: null, src, kind: onServer[0], dst: name, force };
+      }
+
+      const source = this.resolvePushSource(src);
+      if (source.error) return source;
+      const kind = dst ? (full ? full[1] : onServer[0] || source.kind) : source.kind;
+      if (!kind) {
+        return {
+          error: [
+            { cls: 'term-err', text: 'error: The destination you provided is not a full refname (i.e., starting with "refs/").' },
+            { cls: 'term-muted', text: `Serverda yangi branch ochish: git push origin ${src}:refs/heads/${dst || '<branch>'}` }
+          ]
+        };
+      }
+      const target = dst ? name : source.name;
+      return this.isRefName(target) ? { ...source, src, kind, dst: target, force } : invalid;
+    }
+
+    resolvePushSource(src) {
+      const unknown = { error: [{ cls: 'term-err', text: `error: src refspec ${src} does not match any` }] };
+      const branch = name => ({ id: this.branches[name], kind: 'heads', name, label: name, srcBranch: name });
+      const tag = name => ({ id: this.tags[name], kind: 'tags', name, label: name });
+      if (src === 'HEAD' || src === '@') {
+        return this.detached ? { id: this.head, label: 'HEAD' } : { ...branch(this.head), label: 'HEAD' };
+      }
+      const [, fullKind, fullName] = src.match(/^refs\/(heads|tags)\/(.+)$/) || [];
+      const isBranch = Object.hasOwn(this.branches, fullName || src) && fullKind !== 'tags';
+      const isTag = Object.hasOwn(this.tags, fullName || src) && fullKind !== 'heads';
+      if (isBranch && isTag) return { error: [{ cls: 'term-err', text: `error: src refspec ${src} matches more than one` }] };
+      if (isBranch) return branch(fullName || src);
+      if (isTag) return tag(fullName || src);
+      const commit = fullKind ? null : this.resolveRev(src);
+      return commit ? { id: commit.id, label: src } : unknown;
+    }
+
+    // Server push ni qabul qiladimi? null — ha, aks holda rad etish sababi
+    checkPush({ id, kind, dst }, lease, force) {
+      const refs = this.remote[kind === 'heads' ? 'branches' : 'tags'];
+      const old = Object.hasOwn(refs, dst) ? refs[dst] : null;
+      if (old === id) return null;
+      if (lease && !force) {
+        const ref = `origin/${dst}`;
+        const expected = kind === 'heads' && Object.hasOwn(this.tracking, ref) ? this.tracking[ref] : null;
+        if (expected !== old) {
+          return { text: 'stale info', hint: 'Server siz oxirgi marta olgan holatda emas. Avval git fetch qilib, yangi commitlarni ko‘ring.' };
+        }
+      }
+      if (!id && kind === 'heads' && dst === 'main') {
+        return { remote: true, text: 'refusing to delete the current branch: refs/heads/main', hint: 'main — serverdagi asosiy branch, uni o‘chirib bo‘lmaydi.' };
+      }
+      if (!id || !old || lease || force) return null;
+      if (kind === 'tags') {
+        return { text: 'already exists', hint: `Bu tag serverda boshqa commitda turibdi. Ko‘chirish: git push --force origin ${dst}` };
+      }
+      if (!this.commits.some(c => c.id === old)) {
+        return { text: 'fetch first', hint: 'Serverda sizda yo‘q commitlar bor. Avval git pull qiling, keyin qayta push qiling.' };
+      }
+      if (!this.isAncestor(old, id)) {
+        return { text: 'non-fast-forward', hint: 'Serverdagi commitlar yuborilayotgan tarixda yo‘q. Avval git pull qiling yoki tarixni ataylab almashtiring: git push --force-with-lease' };
+      }
+      return null;
+    }
+
+    // git status uchun: joriy branch upstreamdan qancha oldinda yoki orqada
+    upstreamStatus() {
+      if (this.detached || !Object.hasOwn(this.upstream, this.head)) return [];
+      const ref = `origin/${this.upstream[this.head]}`;
+      if (!Object.hasOwn(this.tracking, ref)) {
+        return [{ cls: 'term-warn', text: `Your branch is based on '${ref}', but the upstream is gone.` }];
+      }
+      const mine = this.ancestors(this.getHeadCommitId());
+      const theirs = this.ancestors(this.tracking[ref]);
+      const ahead = [...mine].filter(id => !theirs.has(id)).length;
+      const behind = [...theirs].filter(id => !mine.has(id)).length;
+      const count = n => `${n} commit${n === 1 ? '' : 's'}`;
+      if (ahead && behind) {
+        return [
+          { cls: 'term-warn', text: `Your branch and '${ref}' have diverged,` },
+          { cls: 'term-warn', text: `and have ${ahead} and ${behind} different commits each, respectively.` },
+          { cls: 'term-muted', text: '  (qo‘shish: git pull --no-rebase yoki git pull --rebase)' }
+        ];
+      }
+      if (ahead) {
+        return [
+          { cls: '', text: `Your branch is ahead of '${ref}' by ${count(ahead)}.` },
+          { cls: 'term-muted', text: '  (yuborish: git push)' }
+        ];
+      }
+      if (behind) {
+        return [
+          { cls: '', text: `Your branch is behind '${ref}' by ${count(behind)}, and can be fast-forwarded.` },
+          { cls: 'term-muted', text: '  (olish: git pull)' }
+        ];
+      }
+      return [{ cls: 'term-muted', text: `Your branch is up to date with '${ref}'.` }];
     }
 
     // ---------- Conflict sabab to‘xtagan amallar ----------
@@ -1124,6 +1735,7 @@
       ];
     }
 
+    // fetch va push to‘xtagan amalga tegmaydi; pull o‘zi tekshiradi (git kabi, ba’zan avval fetch qiladi)
     checkPausedOp(sub, args) {
       if (!this.op) return null;
       const finishing = args.includes('--continue') || args.includes('--abort');
@@ -1133,7 +1745,10 @@
         (['merge', 'rebase', 'revert', 'cherry-pick'].includes(sub) && !finishing) ||
         (sub === 'stash' && args[1] !== 'list') ||
         (sub === 'reset' && this.op.type === 'rebase');
-      if (!blocked) return null;
+      return blocked ? this.pausedOpError() : null;
+    }
+
+    pausedOpError() {
       return [
         { cls: 'term-err', text: `error: ${this.op.type} hali tugamagan.` },
         { cls: 'term-muted', text: `Avval "git ${this.op.type} --continue" yoki "git ${this.op.type} --abort" qiling.` }
@@ -1211,6 +1826,7 @@
         const unstaged = this.getModifiedFiles().filter(m => m.status === 'modified' && !this.staged.has(m.file));
         if (unstaged.length) return this.overwriteError('rebase', unstaged.map(m => m.file));
         if (this.staged.size && !this.op.message) return this.stagedLeftoverError();
+        this.op.action = 'rebase';
         const lines = this.staged.size ? [this.commitStaged(this.op.message)] : [];
         return [...lines, ...this.replayRebase()];
       }
@@ -1286,9 +1902,11 @@
         const dirty = this.findOverwritten(res.snapshot);
         if (dirty.length) {
           op.message = null; // hali hech qaysi commit qo‘llanmayapti
+          op.remote = false;
           return [...lines, ...this.overwriteError('rebase', dirty)];
         }
         op.todo.shift();
+        op.remote = Boolean(c.remote);
         op.message = c.message.endsWith(' (rebased)') ? c.message : `${c.message} (rebased)`;
         if (res.conflicts.length) return [...lines, ...this.pauseOnConflict(res)];
 
@@ -1298,7 +1916,7 @@
           continue;
         }
         const id = this.addCommit(op.message, [tip.id], res.snapshot);
-        this.reflog.unshift({ head: id, action: `rebase (pick): ${c.message}` });
+        this.reflog.unshift({ head: id, action: `${op.action} (pick): ${c.message}` });
         lines.push({ cls: 'term-muted', text: `${c.id} → ${id} ${c.message}` });
       }
 
@@ -1309,7 +1927,7 @@
         this.detached = false;
       }
       this.op = null;
-      this.reflog.unshift({ head: tipId, action: `rebase (finish): onto ${op.target}` });
+      this.reflog.unshift({ head: tipId, action: `${op.action} (finish): onto ${op.target}` });
       lines.push({ cls: 'term-ok', text: `Successfully rebased and updated ${op.branch ? `refs/heads/${op.branch}` : 'HEAD'}.` });
       return lines;
     }
@@ -1371,7 +1989,7 @@
       };
 
       const { main, ...others } = this.branches;
-      const refs = [main, this.getHeadCommitId(), ...Object.values(others), ...Object.values(this.tags)].filter(Boolean);
+      const refs = [main, this.getHeadCommitId(), ...Object.values(others), ...Object.values(this.tags), ...Object.values(this.tracking)].filter(Boolean);
       refs.forEach(id => place(id, 0));
       // Merge orqali kirib kelgan zanjirlar (branchi o‘chirilgan bo‘lishi mumkin)
       const reachable = new Set(refs.flatMap(id => [...this.ancestors(id)]));
@@ -1436,6 +2054,7 @@
         const isHeadCommit = this.getHeadCommitId() === c.id;
         const brLabels = Object.entries(this.branches).filter(([, cid]) => cid === c.id).map(([b]) => b);
         const tagLabels = Object.entries(this.tags).filter(([, cid]) => cid === c.id).map(([t]) => t);
+        const remoteLabels = Object.keys(this.tracking).filter(r => this.tracking[r] === c.id);
 
         // Node circle
         nodes += `<circle cx="${p.x}" cy="${p.y}" r="${isHeadCommit ? 8.5 : 6.5}" fill="${p.color}" stroke="#0b0f17" stroke-width="2.5" />`;
@@ -1467,6 +2086,13 @@
           const w = Math.max(42, t.length * 6.8 + 24);
           nodes += `<rect x="${badgeX}" y="${p.y + 4}" width="${w}" height="17" rx="5" fill="#f59e0b" fill-opacity="0.18" stroke="#f59e0b" stroke-width="1" />`;
           nodes += `<text x="${badgeX + 6}" y="${p.y + 15.5}" fill="#f59e0b" font-size="10" font-family="JetBrains Mono, monospace" font-weight="700">${escapeXml(label)}</text>`;
+          badgeX += w + 6;
+        });
+        // origin/* badge lokal branchdan farqli: kulrang va uzuq chiziqli
+        remoteLabels.forEach(r => {
+          const w = Math.max(44, r.length * 6.8 + 14);
+          nodes += `<rect x="${badgeX}" y="${p.y + 4}" width="${w}" height="17" rx="5" fill="#94a3b8" fill-opacity="0.08" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 2" />`;
+          nodes += `<text x="${badgeX + 7}" y="${p.y + 15.5}" fill="#94a3b8" font-size="10" font-family="JetBrains Mono, monospace" font-weight="700">${escapeXml(r)}</text>`;
           badgeX += w + 6;
         });
         width = Math.max(width, badgeX);

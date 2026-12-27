@@ -598,7 +598,7 @@
       </div>
 
       <div class="quick-cmds">
-        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'git log', 'git reflog', 'help']
+        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git log', 'git reflog', 'help']
           .map(cmd => `<button class="quick-cmd-chip" data-quick-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button>`).join('')}
       </div>
 
