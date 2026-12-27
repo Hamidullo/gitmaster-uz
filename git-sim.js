@@ -24,10 +24,13 @@
   }
 
   // Har bir papkada (repozitoriyda) alohida saqlanadigan holat. Serverlar va buyruqlar tarixi esa umumiy
-  const REPO_FIELDS = [
-    'head', 'detached', 'branches', 'branchColors', 'tags', 'files', 'committedFiles', 'staged', 'removed', 'stashes',
-    'op', 'bisect', 'reflog', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream'
+  const WORKTREE_FIELDS = ['head', 'detached', 'files', 'committedFiles', 'staged', 'removed', 'op', 'bisect', 'reflog'];
+  // Bitta repozitoriyning worktreelari shu obyektlarga birgalikda (reference orqali) ega.
+  // Shuning uchun ular faqat joyida o‘zgartiriladi: reset() va clone dan boshqa joyda yangisi tayinlanmaydi
+  const SHARED_FIELDS = [
+    'branches', 'branchColors', 'tags', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees'
   ];
+  const REPO_FIELDS = [...WORKTREE_FIELDS, ...SHARED_FIELDS];
 
   const now = () => new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' });
 
@@ -243,6 +246,7 @@
       this.initialized = true;
       this.folder = 'loyiha';
       this.repos = new Map([[this.folder, null]]); // papka -> holat; joriy papkaning holati shu obyektning o‘zida
+      this.worktrees = [{ folder: this.folder, locked: null }]; // birinchisi asosiy; locked — git worktree lock sababi ('' ham bo‘ladi)
       this.head = 'main'; // branch name or commit id if detached
       this.detached = false;
       this.branches = { main: rootId };
@@ -355,6 +359,8 @@
             { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
             { cls: 'term-muted', text: '  git switch [-c] <branch> [hash]   — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git checkout [-b] <branch> [hash] — branchga o‘tish / yangi ochish' },
+            { cls: 'term-muted', text: '  git worktree add [-b <yangi>] ../<papka> [<branch>] — branchni alohida papkada ochish' },
+            { cls: 'term-muted', text: '  git worktree list | remove <papka> | move | lock | unlock' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
             { cls: 'term-muted', text: '  git merge|rebase|revert|cherry-pick --continue|--abort — conflictdan keyin davom / bekor' },
             { cls: 'term-muted', text: '  git rebase <branch>        — branchga rebase qilish' },
@@ -605,10 +611,11 @@
           const remoteRefs = Object.keys(this.tracking).sort();
           if (args[1] === '-r') return { lines: remoteRefs.map(r => ({ cls: 'term-muted', text: `  ${r}` })) };
           if (args.length === 1 || args[1] === '-a' || args[1] === '-l') {
-            const lines = Object.keys(this.branches).map(b => ({
-              cls: b === this.head && !this.detached ? 'term-ok' : '',
-              text: `${b === this.head && !this.detached ? '* ' : '  '}${b}`
-            }));
+            const elsewhere = new Set(this.linkedStates().filter(s => s.folder !== this.folder && !s.detached).map(s => s.head));
+            const lines = Object.keys(this.branches).map(b => {
+              if (b === this.head && !this.detached) return { cls: 'term-ok', text: `* ${b}` };
+              return elsewhere.has(b) ? { cls: 'term-warn', text: `+ ${b}` } : { cls: '', text: `  ${b}` };
+            });
             if (args[1] === '-a') lines.push(...remoteRefs.map(r => ({ cls: 'term-muted', text: `  remotes/${r}` })));
             return { lines };
           }
@@ -624,6 +631,12 @@
               : this.bisect && !this.bisect.orig.detached && this.bisect.orig.head === target ? 'bisect' : null;
             if (usedBy) {
               return { lines: [{ cls: 'term-err', text: `error: Cannot delete branch '${target}': ${usedBy} davom etmoqda.` }] };
+            }
+            const holder = this.branchHolder(target);
+            if (holder) {
+              return {
+                lines: [{ cls: 'term-err', text: `error: cannot delete branch '${target}' used by worktree at '~/${holder.folder}'${holder.bisecting ? ' for bisect' : ''}` }]
+              };
             }
             delete this.branches[target];
             delete this.upstream[target];
@@ -645,6 +658,7 @@
 
         case 'switch':
         case 'checkout': {
+          if (args.includes('--ignore-other-worktrees')) return { lines: this.unsupportedOption(sub, '--ignore-other-worktrees') };
           const isCreate = args[1] === '-c' || args[1] === '-b';
           let target = isCreate ? args[2] : args[1];
           if (!target) return { lines: [{ cls: 'term-err', text: 'Branch nomini kiriting.' }] };
@@ -683,6 +697,8 @@
 
           // Saqlanmagan o‘zgarishlar yangi branchga birga o‘tadi; ustidan yozilib ketadigan bo‘lsa, o‘tish rad etiladi
           if (Object.hasOwn(this.branches, target)) {
+            const holder = this.branchHolder(target);
+            if (holder) return { lines: this.branchInUseError(target, holder) };
             const { snapshot } = this.getCommit(this.branches[target]);
             const dirty = this.findOverwritten(snapshot);
             if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
@@ -786,6 +802,9 @@
 
         case 'clone':
           return { lines: this.cloneCommand(args.slice(1)) };
+
+        case 'worktree':
+          return { lines: this.worktreeCommand(args.slice(1)) };
 
         case 'remote':
           return { lines: this.remoteCommand(args.slice(1)) };
@@ -2032,12 +2051,8 @@
         ];
       }
       const folder = path === undefined ? key.split('/').pop() : this.folderName(path);
-      if (['', '.', '..', '~'].includes(folder) || this.repos.has(folder)) {
-        return [{ cls: 'term-err', text: `fatal: destination path '${path ?? folder}' already exists and is not an empty directory.` }];
-      }
-      if (/[/\\]/.test(folder)) {
-        return [{ cls: 'term-err', text: `error: simulyatorda papka ichida papka ochilmaydi, bitta nom yozing: '${path}'` }];
-      }
+      const refused = this.checkNewFolder(folder, path, `fatal: destination path '${path ?? folder}' already exists and is not an empty directory.`);
+      if (refused) return refused;
       const remote = opts.origin || 'origin';
       if (!this.isRefName(remote)) return [{ cls: 'term-err', text: `fatal: '${remote}' is not a valid remote name` }];
 
@@ -2077,7 +2092,8 @@
         remotes: { [remote]: url },
         tracking: Object.fromEntries(refs),
         trackingLog: Object.fromEntries(refs.map(([ref, id]) => [ref, [id]])),
-        upstream: isBranch ? { [name]: { remote, branch: name } } : {}
+        upstream: isBranch ? { [name]: { remote, branch: name } } : {},
+        worktrees: [{ folder, locked: null }]
       });
       return [
         { cls: '', text: `Cloning into '${folder}'...` },
@@ -2117,12 +2133,23 @@
       return path.replace(/^(\.\.?|~)\/+(?=.)/, '').replace(/\/+$/, '');
     }
 
+    // Yangi papka ochsa bo‘ladimi? null — ha
+    checkNewFolder(folder, path, taken) {
+      if (['', '.', '..', '~'].includes(folder) || this.repos.has(folder)) return [{ cls: 'term-err', text: taken }];
+      if (!/[/\\]/.test(folder)) return null;
+      return [{ cls: 'term-err', text: `error: simulyatorda papka ichida papka ochilmaydi, bitta nom yozing: '${path}'` }];
+    }
+
     quoteFolder(name) {
       return /\s/.test(name) ? `"${name}"` : name;
     }
 
     changeFolder(args) {
-      const list = { cls: 'term-muted', text: `Mavjud papkalar: ${[...this.repos.keys()].map(f => (f === this.folder ? `${f} (shu yerdasiz)` : f)).join(', ')}` };
+      const list = { cls: 'term-muted', text: `Mavjud papkalar: ${[...this.repos].map(([f, state]) => {
+        const main = (state || this).worktrees[0].folder;
+        const notes = [...(f === main ? [] : [`${main} worktreesi`]), ...(f === this.folder ? ['shu yerdasiz'] : [])];
+        return notes.length ? `${f} (${notes.join(', ')})` : f;
+      }).join(', ')}` };
       if (args.length > 1) return [{ cls: 'term-err', text: 'cd: too many arguments' }];
       const folder = args.length ? this.folderName(args[0]) : '';
       if (['', '..', '~'].includes(folder)) {
@@ -2141,6 +2168,257 @@
     // Barcha papkalarning holati (missiyalar qaysi papkada bajarilgani muhim emas)
     allRepos() {
       return [...this.repos.values()].map(state => state || this);
+    }
+
+    // ---------- git worktree ----------
+
+    // Shu repozitoriyning barcha worktreelari, asosiysi birinchi, qolganlari yo‘l bo‘yicha: { folder, locked, head, op, ... }
+    linkedStates() {
+      const [main, ...others] = this.worktrees;
+      others.sort((a, b) => (a.folder < b.folder ? -1 : 1));
+      return [main, ...others].map(w => {
+        const { head, detached, op, bisect } = this.repos.get(w.folder) || this;
+        return { ...w, head, detached, op, bisect };
+      });
+    }
+
+    // Branch band bo‘lgan worktree: unda ochiq, rebase qilinyapti yoki bisect undan boshlangan. withCurrent — joriy papka ham hisobga olinadi
+    branchHolder(name, withCurrent = false) {
+      for (const { folder, head, detached, op, bisect } of this.linkedStates()) {
+        if (folder === this.folder && !withCurrent) continue;
+        if (bisect && !bisect.orig.detached && bisect.orig.head === name) return { folder, bisecting: true };
+        if ((!detached && head === name) || (op && op.type === 'rebase' && op.branch === name)) return { folder, bisecting: false };
+      }
+      return null;
+    }
+
+    branchInUseError(name, { folder }) {
+      return [
+        { cls: 'term-err', text: `fatal: '${name}' is already used by worktree at '~/${folder}'` },
+        { cls: 'term-muted', text: folder === this.folder
+          ? 'Bu branch shu papkaning o‘zida ochiq. Bitta branch faqat bitta worktreeda ochiladi.'
+          : `Bu branch boshqa papkada ochiq. U yerga o‘tish: cd ${this.quoteFolder(folder)}` }
+      ];
+    }
+
+    worktreeCommand(args) {
+      const [action, ...rest] = args;
+      const usages = {
+        add: '[-b <yangi> | -B <branch>] [-d] [--lock [--reason <sabab>]] <papka> [<branch|commit>]',
+        list: '[-v | --porcelain]',
+        remove: '[-f] <papka>',
+        move: '<papka> <yangi-papka>',
+        lock: '[--reason <sabab>] <papka>',
+        unlock: '<papka>',
+        prune: '[-n] [-v]'
+      };
+      if (!action || !Object.hasOwn(usages, action)) {
+        const [head, ...tail] = Object.entries(usages).map(([name, text]) => `git worktree ${name} ${text}`);
+        return [
+          { cls: 'term-err', text: !action ? 'error: need a subcommand'
+            : action.startsWith('-') ? `error: simulyatorda "git worktree ${action}" opsiyasi qo‘llab-quvvatlanmaydi.`
+            : action === 'repair' ? 'error: simulyatorda "git worktree repair" qo‘llab-quvvatlanmaydi.'
+            : `error: unknown subcommand: \`${action}'` },
+          { cls: 'term-muted', text: `usage: ${head}` },
+          ...tail.map(text => ({ cls: 'term-muted', text: `   or: ${text}` }))
+        ];
+      }
+      const known = {
+        add: { '-b': 'new', '-B': 'reset', '-d': 'detach', '--detach': 'detach', '-f': 'force', '--force': 'force', '--lock': 'lock', '--reason': 'reason' },
+        list: { '-v': 'verbose', '--verbose': 'verbose', '--porcelain': 'porcelain' },
+        remove: { '-f': 'force', '--force': 'force' },
+        move: { '-f': 'force', '--force': 'force' },
+        lock: { '--reason': 'reason' },
+        unlock: {},
+        prune: { '-n': 'dry', '--dry-run': 'dry', '-v': 'verbose', '--verbose': 'verbose' }
+      }[action];
+
+      // Qiymatli opsiyalar: -b nom, -bnom, --reason sabab, --reason=sabab
+      const values = {};
+      const plain = [];
+      for (let i = 0; i < rest.length; i++) {
+        const [, flag, inline] = rest[i].match(/^(-[bB]|--reason=)(.+)$/) || [null, rest[i]];
+        const name = flag.replace(/=$/, '');
+        if (!['-b', '-B', '--reason'].includes(name) || !Object.hasOwn(known, name)) {
+          plain.push(rest[i]);
+          continue;
+        }
+        const value = inline ?? rest[++i];
+        if (value === undefined) return [{ cls: 'term-err', text: `error: ${name} requires a value` }];
+        values[known[name]] = value;
+      }
+      const { error, opts, names } = this.parseRemoteArgs(`worktree ${action}`, plain, known);
+      if (error) return error;
+      const pending = opts.find(o => ['new', 'reset', 'reason'].includes(o)); // -fb kabi birlashtirilgan
+      if (pending) return [{ cls: 'term-err', text: `error: ${Object.keys(known).find(k => known[k] === pending)} requires a value` }];
+
+      const [min, max] = { add: [1, 2], list: [0, 0], move: [2, 2], prune: [0, 0] }[action] || [1, 1];
+      if (names.length < min || names.length > max) {
+        return [{ cls: 'term-err', text: `usage: git worktree ${action} ${usages[action]}` }];
+      }
+      if (action === 'add') return this.worktreeAdd(names, opts, values);
+      if (action === 'list') return this.worktreeList(opts);
+      if (action === 'prune') {
+        return [{ cls: 'term-muted', text: 'Eskirgan worktree yozuvi yo‘q: simulyatorda papka faqat "git worktree remove" bilan o‘chiriladi.' }];
+      }
+
+      // Qolgan amallar mavjud worktree ustida bajariladi
+      const [path, target] = names;
+      const name = this.folderName(path);
+      const folder = name === '.' ? this.folder : name;
+      const entry = this.worktrees.find(w => w.folder === folder);
+      if (!entry) return [{ cls: 'term-err', text: `fatal: '${path}' is not a working tree` }];
+      const isMain = entry === this.worktrees[0];
+      if (action === 'lock' || action === 'unlock') {
+        if (isMain) return [{ cls: 'term-err', text: 'fatal: The main working tree cannot be locked or unlocked' }];
+        if (action === 'unlock' && entry.locked === null) return [{ cls: 'term-err', text: `fatal: '${path}' is not locked` }];
+        if (action === 'lock' && entry.locked !== null) {
+          return [{ cls: 'term-err', text: `fatal: '${path}' is already locked${entry.locked && `, reason: ${entry.locked}`}` }];
+        }
+        entry.locked = action === 'lock' ? values.reason ?? '' : null;
+        return [{ cls: 'term-ok', text: action === 'lock' ? `Worktree qulflandi: ~/${folder}` : `Worktree qulfdan chiqarildi: ~/${folder}` }];
+      }
+      if (isMain) return [{ cls: 'term-err', text: `fatal: '${path}' is a main working tree` }];
+      const forced = opts.filter(o => o === 'force').length;
+      if (entry.locked !== null && forced < 2) {
+        return [
+          { cls: 'term-err', text: `fatal: cannot ${action} a locked working tree${entry.locked ? `, lock reason: ${entry.locked}` : ';'}` },
+          { cls: 'term-err', text: `use '${action} -f -f' to override or unlock first` }
+        ];
+      }
+      return action === 'move' ? this.worktreeMove(entry, target) : this.worktreeRemove(entry, path, forced);
+    }
+
+    worktreeAdd([path, rev], opts, { new: created, reset, reason }) {
+      const has = o => opts.includes(o);
+      const fatal = text => [{ cls: 'term-err', text: `fatal: ${text}` }];
+      if ([created !== undefined, reset !== undefined, has('detach')].filter(Boolean).length > 1) {
+        return fatal("options '-b', '-B', and '--detach' cannot be used together");
+      }
+      if (reason !== undefined && !has('lock')) return fatal("the option '--reason' requires '--lock'");
+
+      const folder = this.folderName(path);
+      let branch = created ?? reset ?? null;
+      let isNew = branch !== null;
+      let source = rev; // yangi branch shu refdan ochiladi
+      if (!isNew && !has('detach')) {
+        // Commit yozilmasa, branch nomi papka nomidan olinadi
+        const name = rev ?? folder.split(/[/\\]/).pop();
+        const owners = rev === undefined || this.resolveRev(rev) ? [] : this.remoteNames().filter(r => Object.hasOwn(this.tracking, `${r}/${rev}`));
+        if (owners.length > 1) {
+          return [
+            ...fatal(`'${rev}' matched multiple (${owners.length}) remote tracking branches`),
+            { cls: 'term-muted', text: `Bu branch bir nechta remote da bor: ${owners.join(', ')}. Birini tanlang:` },
+            { cls: 'term-muted', text: `  git worktree add -b ${rev} ${path} ${owners[0]}/${rev}` }
+          ];
+        }
+        if (Object.hasOwn(this.branches, name)) branch = source = name;
+        else if (rev === undefined || owners.length) {
+          [branch, isNew] = [name, true];
+          if (owners.length) source = `${owners[0]}/${rev}`;
+        }
+      }
+      const exists = branch !== null && Object.hasOwn(this.branches, branch);
+      const holder = exists && created === undefined ? this.branchHolder(branch, true) : null;
+      const inUse = holder && (has('force')
+        ? [{ cls: 'term-err', text: `error: simulyatorda bitta branch ikki worktreeda ochilmaydi, "-f" yordam bermaydi: '${branch}' ~/${holder.folder} da ochiq.` }]
+        : this.branchInUseError(branch, holder));
+      if (inUse && reset !== undefined) return inUse;
+      const start = this.resolveRev(source ?? 'HEAD');
+      if (!start) return fatal(`invalid reference: ${rev}`);
+
+      const title = !branch ? `detached HEAD ${start.id}`
+        : !isNew ? `checking out '${branch}'`
+        : exists && created === undefined ? `resetting branch '${branch}'; was at ${this.branches[branch]}`
+        : `new branch '${branch}'`;
+      const lines = [{ cls: 'term-muted', text: `Preparing worktree (${title})` }];
+      if (created !== undefined && exists) return [...lines, ...fatal(`a branch named '${branch}' already exists`)];
+      if (isNew && !this.isRefName(branch)) {
+        return [
+          ...lines,
+          ...fatal(`'${branch}' is not a valid branch name`),
+          ...(created ?? reset ? [] : [{ cls: 'term-muted', text: `Branch nomini alohida yozing: git worktree add -b <nom> ${this.quoteFolder(path)}` }])
+        ];
+      }
+      const refused = this.checkNewFolder(folder, path, `fatal: '${path}' already exists`);
+      if (refused) return [...lines, ...refused];
+      if (inUse) return [...lines, ...inUse];
+
+      if (isNew) lines.push(...this.createBranch(branch, start, source));
+      this.repos.set(folder, {
+        ...Object.fromEntries(SHARED_FIELDS.map(f => [f, this[f]])),
+        head: branch ?? start.id,
+        detached: branch === null,
+        files: { ...start.snapshot },
+        committedFiles: { ...start.snapshot },
+        staged: new Set(),
+        removed: new Set(),
+        op: null,
+        bisect: null,
+        reflog: [{ head: start.id, action: 'reset: moving to HEAD' }]
+      });
+      this.worktrees.push({ folder, locked: has('lock') ? reason ?? 'added with --lock' : null });
+      return [
+        ...lines,
+        { cls: 'term-ok', text: `HEAD is now at ${start.id} ${start.message}` },
+        { cls: 'term-muted', text: `Yangi papkaga o‘tish: cd ${this.quoteFolder(folder)}` }
+      ];
+    }
+
+    worktreeList(opts) {
+      const [verbose, porcelain] = [opts.includes('verbose'), opts.includes('porcelain')];
+      if (verbose && porcelain) return [{ cls: 'term-err', text: "fatal: options '--verbose' and '--porcelain' cannot be used together" }];
+      const states = this.linkedStates();
+      const width = Math.max(...states.map(s => s.folder.length));
+      return states.flatMap(({ folder, locked, head, detached }, i) => {
+        const id = detached ? head : this.branches[head];
+        const cls = folder === this.folder ? 'term-ok' : '';
+        if (porcelain) {
+          return [
+            ...(i ? [''] : []),
+            `worktree ~/${folder}`,
+            `HEAD ${id}`,
+            detached ? 'detached' : `branch refs/heads/${head}`,
+            ...(locked === null ? [] : [`locked ${locked}`.trimEnd()])
+          ].map(text => ({ cls: '', text }));
+        }
+        const withReason = verbose && locked;
+        const text = `~/${folder.padEnd(width)} ${id} ${detached ? '(detached HEAD)' : `[${head}]`}${locked !== null && !withReason ? ' locked' : ''}`;
+        return [{ cls, text }, ...(withReason ? [{ cls: 'term-muted', text: `\tlocked: ${locked}` }] : [])];
+      });
+    }
+
+    worktreeMove(entry, path) {
+      const from = entry.folder;
+      const folder = this.folderName(path);
+      const refused = this.checkNewFolder(folder, path, `fatal: target '${path}' already exists`);
+      if (refused) return refused;
+      this.repos.set(folder, this.repos.get(from));
+      this.repos.delete(from);
+      entry.folder = folder;
+      if (from === this.folder) this.folder = folder;
+      return [{ cls: 'term-ok', text: `Worktree ko‘chirildi: ~/${from} → ~/${folder}` }];
+    }
+
+    worktreeRemove(entry, path, forced) {
+      const { folder } = entry;
+      if (folder === this.folder) {
+        return [
+          { cls: 'term-err', text: 'error: siz hozir shu papkadasiz, simulyatorda uni ichida turib o‘chirib bo‘lmaydi.' },
+          { cls: 'term-muted', text: `Avval boshqa papkaga o‘ting: cd ${this.quoteFolder(this.worktrees[0].folder)}` }
+        ];
+      }
+      const state = Object.assign(Object.create(GitSimulator.prototype), this.repos.get(folder));
+      // Ignore qilingan fayllar to‘sqinlik qilmaydi, ular papka bilan birga o‘chadi
+      if (!forced && (state.staged.size || state.getModifiedFiles().length || (state.op && state.op.conflicts.size))) {
+        return [
+          { cls: 'term-err', text: `fatal: '${path}' contains modified or untracked files, use --force to delete it` },
+          { cls: 'term-muted', text: `Avval commit yoki stash qiling: cd ${this.quoteFolder(folder)}. --force saqlanmagan ishni butunlay o‘chiradi.` }
+        ];
+      }
+      this.repos.delete(folder);
+      this.worktrees.splice(this.worktrees.indexOf(entry), 1);
+      return [{ cls: 'term-warn', text: `Worktree o‘chirildi: ~/${folder}${state.detached ? '' : ` (${state.head} branchi joyida qoldi)`}` }];
     }
 
     // ---------- teammate, fetch, pull, push ----------
@@ -2919,6 +3197,8 @@
       const isBranch = Object.hasOwn(this.branches, target);
       const commit = this.resolveRev(target);
       if (!commit) return [{ cls: 'term-err', text: `fatal: '${target}' is not a valid commit` }];
+      const holder = isBranch ? this.branchHolder(target) : null;
+      if (holder) return this.branchInUseError(target, holder);
       const dirty = this.findOverwritten(commit.snapshot);
       if (dirty.length) return this.overwriteError('checkout', dirty);
       this.moveTree(commit.snapshot);
@@ -3256,7 +3536,8 @@
       };
 
       const { main, ...others } = this.branches;
-      const refs = [main, this.getHeadCommitId(), ...Object.values(others), ...Object.values(this.tags), ...Object.values(this.tracking)].filter(Boolean);
+      const refs = [main, this.getHeadCommitId(), ...Object.values(others), ...Object.values(this.tags), ...Object.values(this.tracking),
+        ...this.linkedStates().filter(s => s.detached).map(s => s.head)].filter(Boolean);
       refs.forEach(id => place(id, 0));
       // Merge orqali kirib kelgan zanjirlar (branchi o‘chirilgan bo‘lishi mumkin)
       const reachable = new Set(refs.flatMap(id => [...this.ancestors(id)]));

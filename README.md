@@ -35,7 +35,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 |---|---|
 | Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `cd`, `clear`, `help` |
 | Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `rm`, `commit`, `check-ignore` |
-| Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
+| Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `worktree` |
 | Bekor qilish | `git reset`, `revert`, `stash`, `clean` |
 | Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `teammate` |
 | Tarix | `git log`, `show`, `blame`, `reflog`, `tag`, `bisect` |
@@ -46,6 +46,8 @@ Qo'llab-quvvatlanadigan buyruqlar:
 
 `git clone <url>` yangi papkada alohida repozitoriy ochadi, `cd <papka>` esa repozitoriylar orasida o'tkazadi. Notanish URL uchun simulyator kichik namuna loyiha yaratadi. `git remote add` bilan qo'shilgan yangi URL esa endi ochilgan bo'sh server hisoblanadi: unga `git push -u <nom> main` bilan commit yuboring.
 
+`git worktree add ../<papka> <branch>` shu repozitoriyning boshqa branchini yonidagi papkada ochadi. Commitlar, branchlar va stash barcha worktreelar uchun umumiy, fayllar, staging va HEAD esa har birida alohida.
+
 Haqiqiy Git'dan farqlari:
 
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
@@ -55,6 +57,7 @@ Haqiqiy Git'dan farqlari:
 - Faylda bir xil qatorlar takrorlansa, `git show` va `git blame` o'zgarish chegarasini haqiqiy Git'dan boshqa qatorda ko'rsatishi mumkin.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
 - `git clone` yangi papkani joriy papka ichida emas, uning yonida ochadi. Bo'sh repozitoriyni clone qilib bo'lmaydi.
+- `git worktree` ham papkani faqat yonma-yon ochadi. Bitta branchni ikki worktreeda ochib bo'lmaydi (`-f` va `--ignore-other-worktrees` yo'q), turgan papkangizni o'chirish uchun avval `cd` bilan undan chiqing.
 - `git bisect run` haqiqiy testni (masalan, `npm test`) ishga tushirmaydi. Shart fayl bo'yicha yoziladi: `git bisect run test ! -f bug.js` yoki `git bisect run grep -q "matn" app.js`.
 
 ## Loyiha tuzilishi
