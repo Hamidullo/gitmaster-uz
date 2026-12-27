@@ -37,7 +37,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 | Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `rm`, `commit`, `check-ignore` |
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `worktree` |
 | Bekor qilish | `git reset`, `revert`, `stash`, `clean` |
-| Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `teammate` |
+| Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `submodule`, `teammate` |
 | Tarix | `git log`, `show`, `blame`, `reflog`, `tag`, `bisect` |
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
@@ -47,6 +47,8 @@ Qo'llab-quvvatlanadigan buyruqlar:
 `git clone <url>` yangi papkada alohida repozitoriy ochadi, `cd <papka>` esa repozitoriylar orasida o'tkazadi. Notanish URL uchun simulyator kichik namuna loyiha yaratadi. `git remote add` bilan qo'shilgan yangi URL esa endi ochilgan bo'sh server hisoblanadi: unga `git push -u <nom> main` bilan commit yuboring.
 
 `git worktree add ../<papka> <branch>` shu repozitoriyning boshqa branchini yonidagi papkada ochadi. Commitlar, branchlar va stash barcha worktreelar uchun umumiy, fayllar, staging va HEAD esa har birida alohida.
+
+`git submodule add <url> <yo'l>` boshqa repozitoriyni loyiha ichidagi papkaga ulaydi. Asosiy repozitoriy uning fayllarini emas, faqat commitini eslab qoladi, shuning uchun `git switch` yoki `git pull` dan keyin `git submodule update` kerak bo'ladi. `cd libs/ui` submodule ichiga kiradi, `cd ..` qaytaradi. Mashq uchun: submodule ichida commit qiling-u, uni push qilmang. Asosiy repozitoriyni push qilib, `git clone --recurse-submodules` bilan boshqa papkaga oling: Git bunday commitni topa olmaydi. Submodule ichidagi `teammate` va asosiy repozitoriydagi `git submodule update --remote` yangi versiyaga o'tishni ko'rsatadi.
 
 Haqiqiy Git'dan farqlari:
 
@@ -58,6 +60,8 @@ Haqiqiy Git'dan farqlari:
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
 - `git clone` yangi papkani joriy papka ichida emas, uning yonida ochadi. Bo'sh repozitoriyni clone qilib bo'lmaydi.
 - `git worktree` ham papkani faqat yonma-yon ochadi. Bitta branchni ikki worktreeda ochib bo'lmaydi (`-f` va `--ignore-other-worktrees` yo'q), turgan papkangizni o'chirish uchun avval `cd` bilan undan chiqing.
+- `git submodule` da `set-url`, `set-branch`, `summary` va `absorbgitdirs` yo'q, `foreach` bir vaqtda faqat bitta simulyator buyrug'ini bajaradi. Submodule ichida `git worktree` ochilmaydi. Submodulelar 10 qavatdan chuqur, papkalar jami 200 tadan ko'p bo'lmaydi.
+- Submodule papkasi turgan yo'lga oddiy fayl yozadigan `switch` va `reset --hard` doim rad etiladi. Submodule serverida yozilgan commit topilmasa, papka bo'sh qolmaydi: unda serverdagi asosiy branch turadi.
 - `git bisect run` haqiqiy testni (masalan, `npm test`) ishga tushirmaydi. Shart fayl bo'yicha yoziladi: `git bisect run test ! -f bug.js` yoki `git bisect run grep -q "matn" app.js`.
 
 ## Loyiha tuzilishi

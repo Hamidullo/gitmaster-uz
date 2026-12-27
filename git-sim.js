@@ -24,11 +24,11 @@
   }
 
   // Har bir papkada (repozitoriyda) alohida saqlanadigan holat. Serverlar va buyruqlar tarixi esa umumiy
-  const WORKTREE_FIELDS = ['head', 'detached', 'files', 'committedFiles', 'staged', 'removed', 'op', 'bisect', 'reflog'];
+  const WORKTREE_FIELDS = ['head', 'detached', 'files', 'committedFiles', 'staged', 'removed', 'op', 'bisect', 'reflog', 'linkIndex', 'modules', 'module'];
   // Bitta repozitoriyning worktreelari shu obyektlarga birgalikda (reference orqali) ega.
   // Shuning uchun ular faqat joyida o‘zgartiriladi: reset() va clone dan boshqa joyda yangisi tayinlanmaydi
   const SHARED_FIELDS = [
-    'branches', 'branchColors', 'tags', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees'
+    'branches', 'branchColors', 'tags', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees', 'submodules'
   ];
   const REPO_FIELDS = [...WORKTREE_FIELDS, ...SHARED_FIELDS];
 
@@ -142,15 +142,29 @@
   // Snapshotdagi fayl mazmuni; "toString" kabi nomlar uchun ham to‘g‘ri ishlaydi
   const fileIn = (snap, file) => (Object.hasOwn(snap, file) ? snap[file] : undefined);
 
+  // Submodule turgan yo‘lda snapshotda fayl matni emas, submodule commitining manzili (gitlink) yoziladi.
+  // Oxiridagi yangi qator tufayli echo bilan yozilgan xuddi shunday matn gitlink deb olinmaydi
+  const linkTo = id => `Subproject commit ${id}\n`;
+  const linkId = value => /^Subproject commit ([0-9a-f]{7})\n$/.exec(value ?? '')?.[1] ?? null;
+
+  // foreach yoki update --recursive o‘zini o‘zi ko‘paytirsa, sahifa qotib qolmasligi uchun chegara
+  const MAX_SUBMODULE_DEPTH = 10;
+  const MAX_FOLDERS = 200;
+
   // "diff --git" bloki
   function fileDiff(file, before, after, header = `diff --git a/${file} b/${file}`) {
+    // Fayl submodulega (yoki aksincha) aylansa, git ikki alohida diff chiqaradi
+    if (before !== undefined && after !== undefined && Boolean(linkId(before)) !== Boolean(linkId(after))) {
+      return [...fileDiff(file, before, undefined, header), ...fileDiff(file, undefined, after, header)];
+    }
+    const mode = linkId(before ?? after) ? '160000' : '100644';
     const a = splitLines(before);
     const b = splitLines(after);
     const hunks = unifiedHunks(a, b, diffLines(a, b));
     return [
       header,
-      ...(before === undefined ? ['new file mode 100644'] : []),
-      ...(after === undefined ? ['deleted file mode 100644'] : []),
+      ...(before === undefined ? [`new file mode ${mode}`] : []),
+      ...(after === undefined ? [`deleted file mode ${mode}`] : []),
       ...(hunks.length ? [before === undefined ? '--- /dev/null' : `--- a/${file}`, after === undefined ? '+++ /dev/null' : `+++ b/${file}`] : [])
     ].map(text => ({ cls: 'term-muted', text })).concat(hunks);
   }
@@ -256,6 +270,10 @@
       this.committedFiles = { 'README.md': '# Loyiha\nGitMaster UZ simulyatori' };
       this.staged = new Set();
       this.removed = new Set(); // staged ning qismi: indexdan olib tashlangan, HEAD da bor fayllar (diskda untracked bo‘lib qolishi mumkin)
+      this.linkIndex = new Map(); // indexga qo‘shilgan gitlinklar: submodule keyin surilsa ham, commitga shu qiymat yoziladi
+      this.submodules = new Map(); // git submodule init yozgan sozlama: nom -> url
+      this.modules = new Map(); // .git/modules: ishchi papkasi olib tashlangan submodulelar, nom -> holat
+      this.module = null; // shu repozitoriy submodule bo‘lsa, uning nomi
       this.stashes = [];
       this.stashCount = 0;
       this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
@@ -319,7 +337,7 @@
         if (!(f in this.committedFiles) || (this.removed.has(f) && f in this.files)) {
           if (!withIgnored && !this.isTracked(f) && ignoredBy(f)) continue;
           mods.push({ file: f, status: 'untracked' });
-        } else if (this.files[f] !== this.committedFiles[f]) {
+        } else if (this.files[f] !== this.committedFiles[f] || (this.linkIndex.has(f) && this.files[f] !== this.linkIndex.get(f))) {
           mods.push({ file: f, status: 'modified' });
         }
       }
@@ -328,14 +346,28 @@
 
     // Stage qilinmagan o‘zgarishlar. "git rm --cached" dan keyin diskda qolgan fayl ham shu yerda (untracked)
     unstagedChanges() {
-      return this.getModifiedFiles().filter(m => !this.staged.has(m.file) || (m.status === 'untracked' && this.removed.has(m.file)));
+      const mods = this.getModifiedFiles().filter(m => !this.staged.has(m.file) || (m.status === 'untracked' && this.removed.has(m.file)));
+      const links = this.linkFiles();
+      if (!links.length) return mods;
+      return [
+        ...mods.filter(m => m.status === 'untracked' || !links.includes(m.file)),
+        ...links.filter(f => this.isTracked(f)).map(file => ({ file, status: 'modified', notes: this.linkNotes(file) })).filter(m => m.notes.length)
+      ];
     }
 
     exec(rawInput) {
       const input = rawInput.trim();
       if (!input) return { lines: [] };
       this.history.push(input);
+      const before = { folder: this.folder, committed: this.committedFiles, tracked: this.linkFiles().filter(f => this.isTracked(f)) };
+      const res = this.run(input);
+      this.syncLinks();
+      res.lines.push(...this.linkHints(input, before));
+      return res;
+    }
 
+    // Bitta buyruqni joriy papkada bajaradi ("git submodule foreach" ham shuni chaqiradi)
+    run(input) {
       // Clear command handled specially
       if (input === 'clear') return { clear: true, lines: [] };
 
@@ -372,6 +404,10 @@
             { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
             { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
             { cls: 'term-muted', text: '  git clone [-b branch] [-o remote] <url> [papka] — serverdan yangi nusxa olish' },
+            { cls: 'term-muted', text: '  git clone --recurse-submodules <url> — submodulelari bilan birga clone qilish' },
+            { cls: 'term-muted', text: '  git submodule add [-b branch] <url> [yo‘l] — boshqa repozitoriyni loyiha ichiga ulash' },
+            { cls: 'term-muted', text: '  git submodule [status] | init | update [--init] [--remote] [--recursive] | sync' },
+            { cls: 'term-muted', text: '  git submodule foreach \'<buyruq>\' | deinit [-f] <yo‘l>' },
             { cls: 'term-muted', text: '  git remote [-v] | add <nom> <url> | remove <nom> | rename <eski> <yangi>' },
             { cls: 'term-muted', text: '  git remote show|prune|get-url <nom> | set-url <nom> <url>' },
             { cls: 'term-muted', text: '  git fetch [remote] [branch] [--prune] [--all] — serverdagi yangiliklarni olish' },
@@ -389,7 +425,8 @@
 
       // ls
       if (input === 'ls') {
-        const names = Object.keys(this.files).sort();
+        const names = Object.keys(this.files).sort()
+          .map(f => (linkId(this.files[f]) ? `${f}/ (submodule${this.isPopulated(f) ? '' : ', bo‘sh'})` : f));
         return { lines: [{ cls: '', text: names.join('   ') || '(bo‘sh)' }] };
       }
 
@@ -397,10 +434,12 @@
       const touchMatch = input.match(/^touch\s+([^\s]+)$/);
       if (touchMatch) {
         const file = touchMatch[1];
-        if (!(file in this.files)) {
-          this.files[file] = `// ${file}\n`;
+        const { error, files, name } = this.writeTarget(file);
+        if (error) return { lines: error };
+        if (!(name in files)) {
+          files[name] = `// ${name}\n`;
         } else {
-          this.files[file] += `// updated\n`;
+          files[name] += `// updated\n`;
         }
         return { lines: [{ cls: 'term-ok', text: `Fayl tayyor: ${file}` }] };
       }
@@ -411,7 +450,9 @@
         const content = echoMatch[1];
         const file = echoMatch[2];
         const append = input.includes('>>');
-        this.files[file] = append && this.files[file] ? `${this.files[file].replace(/\n$/, '')}\n${content}` : content;
+        const { error, files, name } = this.writeTarget(file);
+        if (error) return { lines: error };
+        files[name] = append && files[name] ? `${files[name].replace(/\n$/, '')}\n${content}` : content;
         return { lines: [{ cls: 'term-ok', text: `"${content}" → ${file} ga yozildi` }] };
       }
 
@@ -470,11 +511,11 @@
           const untracked = mods.filter(m => m.status === 'untracked');
           if (modified.length) {
             lines.push({ cls: 'term-warn', text: 'Changes not staged for commit:' });
-            modified.forEach(m => lines.push({ cls: 'term-warn', text: `    ${Object.hasOwn(this.files, m.file) ? 'modified:' : 'deleted: '} ${m.file}` }));
+            modified.forEach(m => lines.push({ cls: 'term-warn', text: `    ${Object.hasOwn(this.files, m.file) ? 'modified:' : 'deleted: '} ${m.file}${m.notes ? ` (${m.notes.join(', ')})` : ''}` }));
           }
           if (untracked.length) {
             lines.push({ cls: 'term-err', text: 'Untracked files:' });
-            untracked.forEach(m => lines.push({ cls: 'term-err', text: `    ${m.file}` }));
+            untracked.forEach(m => lines.push({ cls: 'term-err', text: `    ${m.file}${linkId(this.files[m.file]) ? '/' : ''}` }));
           }
           if (!stagedList.length && !mods.length && !this.op) {
             lines.push({ cls: 'term-muted', text: 'nothing to commit, working tree clean' });
@@ -485,17 +526,30 @@
         case 'add': {
           const isForce = a => a === '-f' || a === '--force';
           const force = args.some(isForce);
-          const target = args.slice(1).find(a => !isForce(a));
+          const target = this.linkPath(args.slice(1).find(a => !isForce(a)));
           if (!target) return { lines: [{ cls: 'term-err', text: 'Xato: fayl nomi yoki "." kiriting.' }] };
+          const empty = this.op && [...this.op.conflicts].find(f => linkId(fileIn(this.files, f)) && !this.isPopulated(f));
+          if (empty && ['.', '-A', empty].includes(target)) {
+            return {
+              lines: [
+                { cls: 'term-err', text: `error: '${empty}' does not have a commit checked out` },
+                { cls: 'term-err', text: 'fatal: updating files failed' },
+                { cls: 'term-muted', text: `Submodule papkasi bo‘sh. Bekor qiling (git ${this.op.type} --abort), "git submodule update --init" qilib qaytadan urinib ko‘ring.` }
+              ]
+            };
+          }
           if (target === '.' || target === '-A') {
             const mods = this.getModifiedFiles(force);
+            const embedded = mods.filter(m => m.status === 'untracked' && linkId(this.files[m.file]) && !this.moduleAt(m.file));
             const resolved = this.op ? this.op.conflicts.size : 0;
             if (this.op) this.op.conflicts.clear();
             if (!mods.length && resolved) return { lines: [{ cls: 'term-ok', text: `${resolved} ta conflict hal qilindi deb belgilandi.` }] };
             if (!mods.length) return { lines: [{ cls: 'term-muted', text: 'Stage qilinadigan yangi o‘zgarish yo‘q.' }] };
             mods.forEach(m => this.stageFile(m.file));
-            return { lines: [{ cls: 'term-ok', text: `${mods.length} ta fayl stagingga qo‘shildi.` }] };
+            return { lines: [...embedded.flatMap(m => this.embeddedWarning(m.file)), { cls: 'term-ok', text: `${mods.length} ta fayl stagingga qo‘shildi.` }] };
           }
+          const inside = this.outerLink(target);
+          if (inside) return { lines: this.insideSubmoduleError(target, inside) };
           const tracked = this.isTracked(target);
           if (!Object.hasOwn(this.files, target) && !tracked) {
             return { lines: [{ cls: 'term-err', text: `fatal: pathspec '${target}' did not match any files` }] };
@@ -515,11 +569,20 @@
           if (wasConflict && this.files[target] === this.committedFiles[target]) {
             return { lines: [{ cls: 'term-ok', text: `Conflict hal qilindi: ${target}` }] };
           }
+          const warning = !tracked && linkId(this.files[target]) && !this.moduleAt(target) ? this.embeddedWarning(target) : [];
           this.stageFile(target);
           if (this.files[target] === this.committedFiles[target]) {
+            if (linkId(this.files[target]) && this.linkNotes(target).length) {
+              return {
+                lines: [
+                  { cls: 'term-muted', text: `O‘zgarish yo‘q: ${target} — submodule, bu yerda faqat uning commiti stage qilinadi.` },
+                  { cls: 'term-muted', text: `Avval ichida commit qiling: cd ${this.quoteFolder(target)} → git add . → git commit → cd ${this.wayBack(target)}` }
+                ]
+              };
+            }
             return { lines: [{ cls: 'term-muted', text: tracked ? `O‘zgarish yo‘q: ${target}` : `Yana kuzatuvda, HEAD dan farqi yo‘q: ${target}` }] };
           }
-          return { lines: [{ cls: 'term-ok', text: `Staged: ${target}` }] };
+          return { lines: [...warning, { cls: 'term-ok', text: `Staged: ${target}` }] };
         }
 
         case 'diff': {
@@ -534,17 +597,20 @@
             this.staged.forEach(f => {
               lines.push({ cls: 'term-ok', text: `diff --git a/${f} b/${f}` });
               if (this.isStagedDeletion(f)) lines.push(...deletion(f));
+              else if (linkId(this.indexValue(f))) lines.push(...this.linkDiff(this.committedFiles[f], this.indexValue(f)));
               else lines.push({ cls: 'term-ok', text: `+ ${String(this.files[f] || '').split('\n')[0]}` });
             });
             return { lines };
           }
-          const mods = this.unstagedChanges();
+          // Git kabi: submodulega faqat untracked fayl qo‘shilgan bo‘lsa, diff uni ko‘rsatmaydi
+          const mods = this.unstagedChanges().filter(m => !m.notes || m.notes.some(note => note !== 'untracked content'));
           if (!mods.length) return { lines: [{ cls: 'term-muted', text: '(unstaged o‘zgarishlar yo‘q)' }] };
           const lines = [];
           mods.forEach(m => {
             const gone = !Object.hasOwn(this.files, m.file);
             lines.push({ cls: 'term-warn', text: `diff --git a/${m.file} b/${m.file} (${gone ? 'deleted' : m.status})` });
             if (gone) lines.push(...deletion(m.file));
+            else if (m.notes) lines.push(...this.linkDiff(this.indexValue(m.file), this.files[m.file], m.notes.includes('modified content')));
             else lines.push({ cls: 'term-ok', text: `+ ${String(this.files[m.file] || '').split('\n')[0]}` });
           });
           return { lines };
@@ -552,7 +618,7 @@
 
         case 'restore': {
           const unstage = args.includes('--staged');
-          const target = args.find((a, i) => i > 0 && !a.startsWith('-'));
+          const target = this.linkPath(args.find((a, i) => i > 0 && !a.startsWith('-')));
           if (!target) return { lines: [{ cls: 'term-err', text: 'Fayl nomini kiriting: git restore <fayl>' }] };
           if (unstage) {
             if (!this.staged.has(target)) {
@@ -571,6 +637,10 @@
                 { cls: 'term-muted', text: `Fayl indexdan olib tashlangan. Avval: git restore --staged ${target}` }
               ]
             };
+          }
+          if (linkId(this.indexValue(target))) {
+            this.files[target] ??= this.indexValue(target);
+            return { lines: [{ cls: 'term-muted', text: `${target} — submodule, "git restore" uning ichiga tegmaydi. Yozilgan commitga qaytarish: git submodule update ${target}` }] };
           }
           if (target in this.committedFiles) {
             this.files[target] = this.committedFiles[target];
@@ -811,6 +881,9 @@
         case 'worktree':
           return { lines: this.worktreeCommand(args.slice(1)) };
 
+        case 'submodule':
+          return { lines: this.submoduleCommand(args.slice(1)) };
+
         case 'remote':
           return { lines: this.remoteCommand(args.slice(1)) };
 
@@ -861,13 +934,21 @@
           // Ignore qilingan fayllar stashga tushmaydi va joyida qoladi
           const ignoredBy = this.ignoreMatcher();
           const isKept = ([f]) => !Object.hasOwn(this.committedFiles, f) && !this.isTracked(f) && ignoredBy(f);
-          const all = Object.entries(this.files);
+          // Git kabi: submodule surilgani stashga tushmaydi, faqat endi qo‘shilgan submodule saqlanadi
+          const isOldLink = f => Boolean(linkId(fileIn(this.files, f))) && !(this.staged.has(f) && !Object.hasOwn(this.committedFiles, f));
+          const moved = [...this.staged, ...this.unstagedChanges().map(m => m.file)];
+          if (moved.length && moved.every(isOldLink)) {
+            return { lines: [{ cls: 'term-muted', text: 'No local changes to save (submodulelar stash qilinmaydi)' }] };
+          }
+          const all = Object.entries(this.files).filter(([f]) => !isOldLink(f));
+          const links = this.linkFiles().filter(f => this.isTracked(f))
+            .map(f => [f, isOldLink(f) ? this.committedFiles[f] : this.indexValue(f)]).filter(([, value]) => value !== undefined);
           this.stashes.unshift({
             branch: this.head,
             msg,
             base: { ...this.committedFiles },
-            files: Object.fromEntries(all.filter(entry => !isKept(entry))),
-            staged: [...this.staged],
+            files: Object.fromEntries([...all.filter(entry => !isKept(entry)), ...links]),
+            staged: [...this.staged].filter(f => !isOldLink(f)),
             removed: [...this.removed]
           });
           this.stashCount++;
@@ -878,7 +959,7 @@
 
         case 'reset': {
           const mode = args.includes('--hard') ? 'hard' : args.includes('--soft') ? 'soft' : 'mixed';
-          const names = args.slice(1).filter(a => !a.startsWith('-'));
+          const names = args.slice(1).filter(a => !a.startsWith('-')).map(a => this.linkPath(a));
           const rev = names[0] || 'HEAD';
           const target = this.resolveRev(rev);
           const paths = target ? names.slice(1) : names;
@@ -897,6 +978,9 @@
           }
           const snap = target.snapshot;
           if (mode === 'hard') {
+            const subs = this.populatedPaths();
+            const clash = Object.keys(snap).filter(f => this.overSubmodule(f, snap[f], subs) === 'clash');
+            if (clash.length) return { lines: this.overwriteError('reset', clash) };
             // Untracked fayllarga tegilmaydi
             this.files = { ...this.untrackedFiles(), ...snap };
             this.clearStaged();
@@ -904,10 +988,14 @@
             this.clearStaged();
           } else {
             // Index joyida qoladi: unda yo‘q, lekin snap da bor fayl "deleted" bo‘ladi
-            const inIndex = f => this.isTracked(f) && Object.hasOwn(this.files, f);
+            const isLink = f => Boolean(linkId(this.indexValue(f)));
+            const inIndex = f => this.isTracked(f) && (isLink(f) || Object.hasOwn(this.files, f));
+            const value = f => (isLink(f) ? this.indexValue(f) : this.files[f]);
             const names = [...new Set([...this.staged, ...this.changedFiles(this.committedFiles, snap)])];
             const gone = names.filter(f => !inIndex(f) && Object.hasOwn(snap, f));
-            this.staged = new Set(names.filter(f => gone.includes(f) || (inIndex(f) && this.files[f] !== snap[f])));
+            const staged = names.filter(f => gone.includes(f) || (inIndex(f) && value(f) !== snap[f]));
+            this.linkIndex = new Map(staged.filter(f => inIndex(f) && isLink(f)).map(f => [f, value(f)]));
+            this.staged = new Set(staged);
             this.removed = new Set(gone);
           }
           this.committedFiles = { ...snap };
@@ -988,7 +1076,7 @@
             noCommit,
             addOrigin: args.includes('-x'),
             origHead: this.getHeadCommitId(),
-            origStaged: [...this.staged].map(f => [f, this.files[f], this.removed.has(f)]),
+            origStaged: [...this.staged].map(f => [f, this.linkIndex.get(f) ?? this.files[f], this.removed.has(f)]),
             written: new Map(), // pick o‘zi yozgan fayllar va ularning mazmuni
             conflicted: new Set(),
             message: null,
@@ -1108,6 +1196,12 @@
       const commit = this.resolveRev(rev);
       if (!commit) return [{ cls: 'term-err', text: `fatal: invalid object name '${rev}'.` }];
       if (!path) return [`tree ${rev}:`, '', ...Object.keys(commit.snapshot).sort()].map(text => ({ cls: '', text }));
+      if (linkId(fileIn(commit.snapshot, path))) {
+        return [
+          { cls: 'term-err', text: `fatal: bad object ${rev}:${path}` },
+          { cls: 'term-muted', text: `${path} — submodule: bu yerda faqat uning commiti yozilgan (${linkId(commit.snapshot[path])}).` }
+        ];
+      }
       if (Object.hasOwn(commit.snapshot, path)) return splitLines(commit.snapshot[path]).map(text => ({ cls: '', text }));
       const reason = Object.hasOwn(this.files, path) ? 'exists on disk, but not in' : 'does not exist in';
       return [{ cls: 'term-err', text: `fatal: path '${path}' ${reason} '${rev}'` }];
@@ -1209,12 +1303,14 @@
         if (!commit) return [{ cls: 'term-err', text: `fatal: bad revision '${rev}'` }];
         if (!Object.hasOwn(commit.snapshot, file)) return [{ cls: 'term-err', text: `fatal: no such path ${file} in ${rev}` }];
         text = commit.snapshot[file];
+        if (linkId(text)) return [{ cls: 'term-err', text: `fatal: unsupported file type ${file}` }];
         [{ origins }] = this.blameSources(file, [commit.id], ignoreSpace);
       } else {
         const tracked = Object.hasOwn(this.committedFiles, file) || this.staged.has(file) || Boolean(this.op && this.op.conflicts.has(file));
         if (!tracked) return [{ cls: 'term-err', text: `fatal: no such path '${file}' in HEAD` }];
         if (!Object.hasOwn(this.files, file)) return [{ cls: 'term-err', text: `fatal: Cannot lstat '${file}': No such file or directory` }];
         text = this.files[file];
+        if (linkId(text)) return [{ cls: 'term-err', text: `fatal: unsupported file type ${file}` }];
         // Merge to‘xtab turganda ishchi fayl ikkala tomonning ham davomi
         const parents = this.op && this.op.type === 'merge' ? this.op.parents : [this.getHeadCommitId()];
         origins = this.blameOrigins(text, this.blameSources(file, parents, ignoreSpace), 'worktree', ignoreSpace);
@@ -1413,7 +1509,7 @@
     ignoreMatcher() {
       const lookup = this.ignoreLookup();
       return file => {
-        const hit = lookup(file);
+        const hit = lookup(file, Boolean(linkId(fileIn(this.files, file))));
         return hit && !hit.rule.negate ? hit.path : null;
       };
     }
@@ -1446,7 +1542,9 @@
           else if (part && part !== '.') path.push(part);
         }
         const clean = path.join('/');
-        const isDir = Object.keys(this.files).some(f => f.startsWith(`${clean}/`));
+        const inside = this.outerLink(clean);
+        if (inside) return fatal(`Pathspec '${name}' is in submodule '${inside}'`);
+        const isDir = Boolean(linkId(fileIn(this.files, clean))) || Object.keys(this.files).some(f => f.startsWith(`${clean}/`));
         // Kuzatuvdagi faylga (va ichida shunday fayl bor papkaga) .gitignore ta’sir qilmaydi
         const isTracked = tracked.some(f => f === clean || f.startsWith(`${clean}/`));
         // Git "papka/" ni papkaning ichi deb tekshiradi
@@ -1488,9 +1586,10 @@
       const has = o => opts.includes(o);
 
       const tracked = this.trackedFiles();
+      const links = this.trackedLinks();
       const chosen = new Set();
       for (const spec of names) {
-        const matches = tracked.map(f => [f, matchPath(spec, f)]).filter(([, kind]) => kind);
+        const matches = tracked.map(f => [f, matchPath(links.includes(f) ? spec.replace(/\/+$/, '') : spec, f)]).filter(([, kind]) => kind);
         if (!matches.length && !has('ignore-unmatch')) {
           return [{ cls: 'term-err', text: `fatal: pathspec '${spec}' did not match any files` }];
         }
@@ -1500,11 +1599,28 @@
         matches.forEach(([f]) => chosen.add(f));
       }
       const files = [...chosen].sort();
+      const modules = has('cached') ? [] : files.filter(f => links.includes(f));
+      if (files.some(f => links.includes(f))) {
+        const refused = this.checkGitmodules(true);
+        if (refused) return refused;
+      }
+
+      // Stage qilingan submodule ichida yana o‘zgarish bor: git uni --cached bilan ham -f siz olib tashlamaydi
+      const pinned = has('force') ? [] : files.filter(f => links.includes(f) && this.staged.has(f) && this.linkNotes(f).length);
+      if (pinned.length) {
+        return [
+          `error: the following ${pinned.length > 1 ? 'files have' : 'file has'} staged content different from both the`,
+          'file and the HEAD:',
+          ...pinned.map(f => `    ${f}`),
+          '(use -f to force removal)'
+        ].map(text => ({ cls: 'term-err', text }));
+      }
 
       // Boshqa joyda saqlanmagan mazmun -f siz o‘chirilmaydi. Bitta fayl rad etilsa, hech biriga tegilmaydi
+      // Conflictdagi fayl bundan mustasno, conflictdagi submodule esa yo‘q: ichida saqlanmagan ish bo‘lishi mumkin
       if (!has('force') && !has('cached')) {
-        const unsaved = files.filter(f => Object.hasOwn(this.files, f) && this.files[f] !== this.committedFiles[f]
-          && !(this.op && this.op.conflicts.has(f)));
+        const unsaved = files.filter(f => Object.hasOwn(this.files, f) && (this.files[f] !== this.committedFiles[f] || (links.includes(f) && (this.staged.has(f) || this.linkNotes(f).length)))
+          && !(this.op && this.op.conflicts.has(f) && !(this.isPopulated(f) && Object.hasOwn(this.committedFiles, f))));
         const refused = [
           [unsaved.filter(f => this.staged.has(f)), 'changes staged in the index'],
           [unsaved.filter(f => !this.staged.has(f)), 'local modifications']
@@ -1518,9 +1634,11 @@
         }
       }
 
+      const lines = [];
       if (!has('dry')) {
         for (const f of files) {
           if (this.op) this.op.conflicts.delete(f);
+          if (modules.includes(f)) lines.push(...this.forgetModule(f));
           if (!has('cached')) delete this.files[f];
           this.unstageFile(f);
           if (Object.hasOwn(this.committedFiles, f)) {
@@ -1529,7 +1647,7 @@
           }
         }
       }
-      return has('quiet') ? [] : files.map(f => ({ cls: 'term-warn', text: `rm '${f}'` }));
+      return has('quiet') ? lines : [...lines, ...files.map(f => ({ cls: 'term-warn', text: `rm '${f}'` }))];
     }
 
     cleanCommand(args) {
@@ -1548,8 +1666,11 @@
       if (has('all') && has('only-ignored')) return [{ cls: 'term-err', text: "fatal: options '-x' and '-X' cannot be used together" }];
 
       const ignoredBy = this.ignoreMatcher();
+      // Boshqa repozitoriy (submodule papkasi) faqat -ff bilan o‘chadi
+      const isLink = f => Boolean(linkId(this.files[f]));
+      const deep = opts.filter(o => o === 'force').length > 1;
       const removable = new Set(Object.keys(this.files)
-        .filter(f => !this.isTracked(f) && (has('all') || Boolean(ignoredBy(f)) === has('only-ignored'))));
+        .filter(f => (deep || !isLink(f)) && !this.isTracked(f) && (has('all') || Boolean(ignoredBy(f)) === has('only-ignored'))));
       const tracked = this.trackedFiles();
       const everything = [...new Set([...Object.keys(this.files), ...tracked])];
       const inside = (list, dir) => list.filter(f => f.startsWith(`${dir}/`));
@@ -1559,16 +1680,30 @@
       const items = new Map();
       let skipped = false;
       for (const f of removable) {
-        const dirs = parentDirs(f);
+        const dirs = isLink(f) ? [...parentDirs(f), f] : parentDirs(f);
         const whole = dirs.find(dir => wanted(dir, true) && inside(everything, dir).every(other => removable.has(other)));
         const inUntrackedDir = dirs.length > 0 && !inside(tracked, dirs[dirs.length - 1]).length;
         if (whole === undefined && !wanted(f, false)) continue;
         if (!has('dirs') && !names.length && (whole !== undefined || (inUntrackedDir && !has('only-ignored')))) skipped = true;
-        else if (whole !== undefined) items.set(`${whole}/`, inside(everything, whole));
+        else if (whole !== undefined) items.set(`${whole}/`, [...inside(everything, whole), ...(whole === f ? [f] : [])]);
         else items.set(f, [f]);
       }
-      if (!has('dry')) [...items.values()].flat().forEach(f => delete this.files[f]);
+      const repos = deep || !(has('dirs') || names.length) ? [] : this.linkFiles()
+        .filter(f => !this.isTracked(f) && (has('all') || Boolean(ignoredBy(f)) === has('only-ignored')) && [...parentDirs(f), f].some(dir => wanted(dir, true)));
+      if (!has('dry')) {
+        new Set([...items.values()].flat()).forEach(f => {
+          if (isLink(f)) this.detachModule(f);
+          delete this.files[f];
+        });
+      }
       if (has('quiet')) return [];
+      if (repos.length) {
+        return [
+          ...[...items.keys()].sort().map(item => ({ cls: 'term-warn', text: `${has('dry') ? 'Would remove' : 'Removing'} ${item}` })),
+          ...repos.map(f => ({ cls: 'term-muted', text: `${has('dry') ? 'Would skip' : 'Skipping'} repository ${f}` })),
+          { cls: 'term-muted', text: 'Submodule papkasi alohida repozitoriy: uni saqlanmagan ishlari bilan o‘chirish uchun git clean -ffd' }
+        ];
+      }
       if (!items.size) {
         return [{ cls: 'term-muted', text: `Tozalanadigan untracked fayl yo‘q${skipped ? ' (untracked papkalar uchun -d qo‘shing)' : ''}.` }];
       }
@@ -1582,9 +1717,15 @@
       const snapshot = { ...this.committedFiles };
       this.staged.forEach(f => {
         if (this.isStagedDeletion(f)) delete snapshot[f];
-        else snapshot[f] = this.files[f];
+        else snapshot[f] = this.indexValue(f);
       });
       return snapshot;
+    }
+
+    // Indexdagi mazmun. Fayllar uchun u ishchi papkadagi matn bilan bir, submodule esa stage qilingandan keyin ham surilishi mumkin
+    indexValue(f) {
+      if (this.removed.has(f)) return undefined;
+      return this.staged.has(f) ? this.linkIndex.get(f) ?? fileIn(this.files, f) : fileIn(this.committedFiles, f);
     }
 
     // Fayl indexda bormi (conflictdagi fayl ham kuzatuvda)
@@ -1599,6 +1740,7 @@
 
     // Indexga ishchi papkadagi holatni yozadi ("git add" kabi)
     stageFile(f) {
+      this.linkIndex.delete(f); // yangi qiymatini syncLinks yozadi
       if (this.files[f] === this.committedFiles[f]) return this.unstageFile(f);
       this.staged.add(f);
       if (Object.hasOwn(this.files, f)) this.removed.delete(f);
@@ -1609,11 +1751,13 @@
     unstageFile(f) {
       this.staged.delete(f);
       this.removed.delete(f);
+      this.linkIndex.delete(f);
     }
 
     clearStaged() {
       this.staged.clear();
       this.removed.clear();
+      this.linkIndex.clear();
     }
 
     changedFiles(a, b) {
@@ -1631,6 +1775,7 @@
     mergeSnapshots(base, ours, theirs, label) {
       const snapshot = {};
       const conflicts = [];
+      const notes = [];
       for (const f of new Set([...Object.keys(base), ...Object.keys(ours), ...Object.keys(theirs)])) {
         const [b, o, t] = [base[f], ours[f], theirs[f]];
         let result;
@@ -1641,19 +1786,31 @@
         } else if (o === undefined || t === undefined) {
           conflicts.push({ file: f, kind: 'modify/delete' });
           result = o === undefined ? t : o;
+        } else if (linkId(o) && linkId(t)) {
+          const merged = this.mergeLinks(f, linkId(b), linkId(o), linkId(t));
+          if (merged.id) notes.push({ cls: 'term-muted', text: `Note: Fast-forwarding submodule ${f} to ${merged.id}` });
+          else conflicts.push({ file: f, kind: 'submodule', reason: merged.reason, theirs: linkId(t) });
+          result = merged.id ? linkTo(merged.id) : o;
+        } else if (linkId(o) || linkId(t)) {
+          conflicts.push({ file: f, kind: 'distinct types' });
+          result = o;
         } else {
           conflicts.push({ file: f, kind: b === undefined ? 'add/add' : 'content' });
           result = `<<<<<<< HEAD\n${o}\n=======\n${t}\n>>>>>>> ${label}`;
         }
         if (result !== undefined) snapshot[f] = result;
       }
-      return { snapshot, conflicts };
+      return { snapshot, conflicts, notes };
     }
 
     // HEAD dan snap ga o‘tishda ustidan yozilib ketadigan saqlanmagan fayllar
     findOverwritten(snap) {
+      const subs = this.populatedPaths();
       return this.changedFiles(this.committedFiles, snap).filter(f => {
         const staged = this.staged.has(f);
+        const kind = this.overSubmodule(f, snap[f], subs);
+        if (kind === 'clash') return true;
+        if (kind === 'link') return (staged || this.removed.has(f)) && this.indexValue(f) !== snap[f];
         if (this.removed.has(f)) return f in this.files || f in snap;
         if (this.files[f] === this.committedFiles[f]) return false;
         if (!(f in this.files) && !staged) return false;
@@ -1775,7 +1932,7 @@
       }
       const id = this.addCommit(message, [curId, srcId], res.snapshot, remote);
       this.reflog.unshift({ head: id, action: `${action}: Merge made` });
-      return [{ cls: 'term-ok', text: `Merge made by the 'ort' strategy: '${source}' → '${this.detached ? 'HEAD' : this.head}' (${id})` }];
+      return [...res.notes, { cls: 'term-ok', text: `Merge made by the 'ort' strategy: '${source}' → '${this.detached ? 'HEAD' : this.head}' (${id})` }];
     }
 
     // "git rebase main x": x ga o‘tib, uni main ustiga ko‘chiradi. x branch bo‘lmasa (tag, hash) HEAD detached bo‘ladi
@@ -1788,9 +1945,18 @@
       return this.startRebase(ontoId, { target, other: { name, branch, id: commit.id } });
     }
 
+    // Stage qilingan va qilinmagan o‘zgarishlar, submodulelarsiz. Git kabi: submodule surilgani rebase ga to‘sqinlik qilmaydi
+    stagedFiles() {
+      return [...this.staged].filter(f => !this.linkIndex.has(f) && !linkId(fileIn(this.committedFiles, f)));
+    }
+
+    modifiedFiles() {
+      return this.getModifiedFiles().filter(m => m.status === 'modified' && !this.staged.has(m.file) && !linkId(fileIn(this.files, m.file)));
+    }
+
     // Saqlanmagan o‘zgarish bo‘lsa rebase boshlanmaydi. null — to‘siq yo‘q
     rebaseBlocked() {
-      if (!this.staged.size && !this.getModifiedFiles().some(m => m.status === 'modified')) return null;
+      if (!this.stagedFiles().length && !this.modifiedFiles().length) return null;
       return [
         { cls: 'term-err', text: 'error: cannot rebase: You have unstaged or uncommitted changes.' },
         { cls: 'term-err', text: 'error: Please commit or stash them.' }
@@ -2053,7 +2219,7 @@
       ].map(text => ({ cls: '', text }));
     }
 
-    // git clone [-b branch] [-o remote] <url> [papka]. Joriy repozitoriyga tegmaydi, yonida yangi papka ochadi
+    // git clone [-b branch] [-o remote] [--recurse-submodules] <url> [papka]. Joriy repozitoriyga tegmaydi, yonida yangi papka ochadi
     cloneCommand(args) {
       const known = { '-b': 'branch', '--branch': 'branch', '-o': 'origin', '--origin': 'origin' };
       const opts = {};
@@ -2064,10 +2230,14 @@
           names.push(args[i]);
           continue;
         }
+        if (['--recurse-submodules', '--recursive'].includes(args[i])) {
+          opts.recurse = true;
+          continue;
+        }
         if (!Object.hasOwn(known, flag)) {
           return [
             { cls: 'term-err', text: `error: simulyatorda "git clone ${args[i]}" opsiyasi qo‘llab-quvvatlanmaydi.` },
-            { cls: 'term-muted', text: `Mavjud opsiyalar: ${Object.keys(known).join(', ')}` }
+            { cls: 'term-muted', text: `Mavjud opsiyalar: ${Object.keys(known).join(', ')}, --recurse-submodules` }
           ];
         }
         const value = inline ?? args[++i];
@@ -2091,51 +2261,75 @@
       const remote = opts.origin || 'origin';
       if (!this.isRefName(remote)) return [{ cls: 'term-err', text: `fatal: '${remote}' is not a valid remote name` }];
 
+      const { error, state } = this.cloneState({ url, folder, remote, branch: opts.branch });
+      if (error) return error;
+      if (opts.recurse) state.submodules.set('.', null);
+      this.repos.set(folder, state);
+      const modules = opts.recurse
+        ? this.inRepo(folder, () => this.submoduleUpdate(this.trackedLinks().filter(f => this.moduleAt(f)), ['init', 'recursive'])).lines
+        : [];
+      const empty = !opts.recurse && Object.values(state.files).some(linkId);
+      return [
+        { cls: '', text: `Cloning into '${folder}'...` },
+        { cls: 'term-ok', text: 'done.' },
+        ...(state.detached ? [{ cls: 'term-warn', text: `Note: switching to '${state.head}'. You are in detached HEAD state.` }] : []),
+        ...modules,
+        { cls: 'term-muted', text: `Yangi repozitoriyga o‘tish: cd ${this.quoteFolder(folder)}` },
+        ...(empty ? [{ cls: 'term-muted', text: 'Ichida submodule bor, papkasi hali bo‘sh: git submodule update --init (keyingi safar: git clone --recurse-submodules)' }] : [])
+      ];
+    }
+
+    // url dagi serverdan olingan yangi repozitoriy. Natija: { state } yoki { error }
+    cloneState({ url, folder, remote, branch }) {
+      const key = this.serverKey(url);
+      if (key === null) return { error: [{ cls: 'term-err', text: `fatal: repository '${url}' does not exist` }] };
       if (!this.servers.has(key)) this.servers.set(key, this.sampleServer(key.split('/').pop()));
       const server = this.servers.get(key);
       if (!server.head) {
-        return [
-          { cls: 'term-err', text: `error: '${url}' — bo‘sh repozitoriy, simulyator uni clone qila olmaydi.` },
-          { cls: 'term-muted', text: 'Avval unga mavjud repozitoriydan branch yuboring (git remote add, git push), keyin clone qiling.' }
-        ];
+        return {
+          error: [
+            { cls: 'term-err', text: `error: '${url}' — bo‘sh repozitoriy, simulyator uni clone qila olmaydi.` },
+            { cls: 'term-muted', text: 'Avval unga mavjud repozitoriydan branch yuboring (git remote add, git push), keyin clone qiling.' }
+          ]
+        };
       }
-      const name = opts.branch || server.head;
+      const name = branch || server.head;
       const isBranch = Object.hasOwn(server.branches, name);
       if (!isBranch && !Object.hasOwn(server.tags, name)) {
-        return [{ cls: 'term-err', text: `fatal: Remote branch ${name} not found in upstream ${remote}` }];
+        return { error: [{ cls: 'term-err', text: `fatal: Remote branch ${name} not found in upstream ${remote}` }] };
       }
 
       const headId = isBranch ? server.branches[name] : server.tags[name];
       const commits = this.receiveCommits(server, [], [...Object.values(server.branches), ...Object.values(server.tags)]);
       const { snapshot } = commits.find(c => c.id === headId);
       const refs = Object.keys(server.branches).sort().map(b => [`${remote}/${b}`, server.branches[b]]);
-      this.repos.set(folder, {
-        head: isBranch ? name : headId,
-        detached: !isBranch,
-        branches: isBranch ? { [name]: headId } : {},
-        branchColors: { [server.head]: BRANCH_COLORS[0] },
-        tags: { ...server.tags },
-        files: { ...snapshot },
-        committedFiles: { ...snapshot },
-        staged: new Set(),
-        removed: new Set(),
-        stashes: [],
-        op: null,
-        bisect: null,
-        reflog: [{ head: headId, action: `clone: from ${url}` }],
-        commits,
-        remotes: { [remote]: url },
-        tracking: Object.fromEntries(refs),
-        trackingLog: Object.fromEntries(refs.map(([ref, id]) => [ref, [id]])),
-        upstream: isBranch ? { [name]: { remote, branch: name } } : {},
-        worktrees: [{ folder, locked: null }]
-      });
-      return [
-        { cls: '', text: `Cloning into '${folder}'...` },
-        { cls: 'term-ok', text: 'done.' },
-        ...(isBranch ? [] : [{ cls: 'term-warn', text: `Note: switching to '${headId}'. You are in detached HEAD state.` }]),
-        { cls: 'term-muted', text: `Yangi repozitoriyga o‘tish: cd ${this.quoteFolder(folder)}` }
-      ];
+      return {
+        state: {
+          head: isBranch ? name : headId,
+          detached: !isBranch,
+          branches: isBranch ? { [name]: headId } : {},
+          branchColors: { [server.head]: BRANCH_COLORS[0] },
+          tags: { ...server.tags },
+          files: { ...snapshot },
+          committedFiles: { ...snapshot },
+          staged: new Set(),
+          removed: new Set(),
+          linkIndex: new Map(),
+          submodules: new Map(),
+          modules: new Map(),
+          module: null,
+          stashes: [],
+          op: null,
+          bisect: null,
+          reflog: [{ head: headId, action: `clone: from ${url}` }],
+          commits,
+          remotes: { [remote]: url },
+          tracking: Object.fromEntries(refs),
+          trackingLog: Object.fromEntries(refs.map(([ref, id]) => [ref, [id]])),
+          upstream: isBranch ? { [name]: { remote, branch: name } } : {},
+          worktrees: [{ folder, locked: null }]
+        }
+      };
     }
 
     // Hali hech kim ko‘rmagan URL uchun kichik tayyor loyiha
@@ -2182,22 +2376,55 @@
     changeFolder(args) {
       const list = { cls: 'term-muted', text: `Mavjud papkalar: ${[...this.repos].map(([f, state]) => {
         const main = (state || this).worktrees[0].folder;
-        const notes = [...(f === main ? [] : [`${main} worktreesi`]), ...(f === this.folder ? ['shu yerdasiz'] : [])];
+        const outer = this.enclosingRepo(f);
+        const notes = [...(outer ? [`${outer} submodulesi`] : []), ...(f === main ? [] : [`${main} worktreesi`]), ...(f === this.folder ? ['shu yerdasiz'] : [])];
         return notes.length ? `${f} (${notes.join(', ')})` : f;
       }).join(', ')}` };
       if (args.length > 1) return [{ cls: 'term-err', text: 'cd: too many arguments' }];
-      const folder = args.length ? this.folderName(args[0]) : '';
+      const folder = args.length ? this.findFolder(args[0]) : '';
       if (['', '..', '~'].includes(folder)) {
         return [{ cls: 'term-muted', text: 'Simulyatorda faqat repozitoriylar orasida o‘tish mumkin: cd <papka>' }, list];
       }
-      if (folder !== '.' && !this.repos.has(folder)) return [{ cls: 'term-err', text: `cd: no such file or directory: ${args[0]}` }, list];
-      if (folder !== '.' && folder !== this.folder) {
-        this.repos.set(this.folder, Object.fromEntries(REPO_FIELDS.map(f => [f, this[f]])));
-        Object.assign(this, this.repos.get(folder));
-        this.repos.set(folder, null);
-        this.folder = folder;
+      const empty = folder !== '.' && !this.repos.has(folder) && this.linkPath(args[0]);
+      if (empty && linkId(fileIn(this.files, empty))) {
+        return [{ cls: 'term-warn', text: `${empty} — submodule, papkasi hali bo‘sh. Yuklab olish: git submodule update --init` }];
       }
+      if (folder !== '.' && !this.repos.has(folder)) return [{ cls: 'term-err', text: `cd: no such file or directory: ${args[0]}` }, list];
+      if (folder !== '.') this.enterFolder(folder);
       return [{ cls: 'term-ok', text: `Joriy papka: ~/${this.folder}` }];
+    }
+
+    // cd da yozilgan yo‘l -> papka. Submodulelar joriy repozitoriy ichida, qolgan repozitoriylar yonma-yon turadi
+    findFolder(path) {
+      const parts = path.startsWith('~') ? [] : this.folder.split('/');
+      for (const part of path.replace(/^~/, '').split('/')) {
+        if (part === '..') parts.pop();
+        else if (part && part !== '.') parts.push(part);
+      }
+      const folder = parts.join('/');
+      if (this.repos.has(folder)) return folder;
+      // libs/ui dan "cd ..": libs oddiy papka, shuning uchun uni o‘rab turgan repozitoriyga qaytiladi
+      const outer = /^[./]+$/.test(path) ? this.enclosingRepo(folder) : null;
+      return outer ?? this.folderName(path);
+    }
+
+    enterFolder(folder) {
+      if (folder === this.folder) return;
+      this.repos.set(this.folder, Object.fromEntries(REPO_FIELDS.map(f => [f, this[f]])));
+      Object.assign(this, this.repos.get(folder));
+      this.repos.set(folder, null);
+      this.folder = folder;
+    }
+
+    // Boshqa papkada amal bajarib, albatta joyiga qaytadi
+    inRepo(folder, action) {
+      const back = this.folder;
+      this.enterFolder(folder);
+      try {
+        return action();
+      } finally {
+        this.enterFolder(back);
+      }
     }
 
     // Barcha papkalarning holati (missiyalar qaysi papkada bajarilgani muhim emas)
@@ -2284,6 +2511,13 @@
       }
       const { error, opts, names } = this.parseRemoteArgs(`worktree ${action}`, plain, known);
       if (error) return error;
+      const outer = this.enclosingRepo(this.folder);
+      if (outer && action === 'add') {
+        return [
+          { cls: 'term-err', text: 'error: simulyatorda submodule uchun worktree ochilmaydi.' },
+          { cls: 'term-muted', text: `Asosiy repozitoriyda oching: cd ${this.wayBack(this.folder.slice(outer.length + 1))}` }
+        ];
+      }
       const pending = opts.find(o => ['new', 'reset', 'reason'].includes(o)); // -fb kabi birlashtirilgan
       if (pending) return [{ cls: 'term-err', text: `error: ${Object.keys(known).find(k => known[k] === pending)} requires a value` }];
 
@@ -2388,6 +2622,9 @@
         committedFiles: { ...start.snapshot },
         staged: new Set(),
         removed: new Set(),
+        linkIndex: new Map(),
+        modules: new Map(), // git kabi: har bir worktree submodulelarni alohida yuklaydi
+        module: null,
         op: null,
         bisect: null,
         reflog: [{ head: start.id, action: 'reset: moving to HEAD' }]
@@ -2423,8 +2660,16 @@
       });
     }
 
+    // Ichida submodule yuklangan worktree ko‘chirilmaydi va --force siz o‘chirilmaydi
+    worktreeModulesError({ folder }) {
+      if (!(this.repos.get(folder) || this).modules.size && ![...this.repos.keys()].some(key => key.startsWith(`${folder}/`))) return null;
+      return [{ cls: 'term-err', text: 'fatal: working trees containing submodules cannot be moved or removed' }];
+    }
+
     worktreeMove(entry, path) {
       const from = entry.folder;
+      const withModules = this.worktreeModulesError(entry);
+      if (withModules) return withModules;
       const folder = this.folderName(path);
       const refused = this.checkNewFolder(folder, path, `fatal: target '${path}' already exists`);
       if (refused) return refused;
@@ -2444,6 +2689,8 @@
         ];
       }
       const state = Object.assign(Object.create(GitSimulator.prototype), this.repos.get(folder));
+      const withModules = forced ? null : this.worktreeModulesError(entry);
+      if (withModules) return [...withModules, { cls: 'term-muted', text: '--force uni submodulelari bilan birga o‘chiradi: ulardagi push qilinmagan ish yo‘qoladi.' }];
       // Ignore qilingan fayllar to‘sqinlik qilmaydi, ular papka bilan birga o‘chadi
       if (!forced && (state.staged.size || state.getModifiedFiles().length || (state.op && state.op.conflicts.size))) {
         return [
@@ -2451,9 +2698,813 @@
           { cls: 'term-muted', text: `Avval commit yoki stash qiling: cd ${this.quoteFolder(folder)}. --force saqlanmagan ishni butunlay o‘chiradi.` }
         ];
       }
-      this.repos.delete(folder);
+      [...this.repos.keys()].filter(key => key === folder || key.startsWith(`${folder}/`)).forEach(key => this.repos.delete(key));
       this.worktrees.splice(this.worktrees.indexOf(entry), 1);
       return [{ cls: 'term-warn', text: `Worktree o‘chirildi: ~/${folder}${state.detached ? '' : ` (${state.head} branchi joyida qoldi)`}` }];
+    }
+
+    // ---------- git submodule ----------
+
+    // Submodule — papkasi shu repozitoriy ichida turgan to‘liq repozitoriy: this.repos dagi kaliti "loyiha/libs/ui".
+    // Tashqi repozitoriy uning fayllarini emas, faqat commitini biladi: files["libs/ui"] = gitlink (linkTo)
+
+    // Shu papkani o‘z ichiga olgan eng yaqin repozitoriy yoki null
+    enclosingRepo(folder) {
+      return parentDirs(folder).findLast(dir => this.repos.has(dir)) ?? null;
+    }
+
+    // Joriy repozitoriy ichida haqiqatan ochilgan (bo‘sh emas) submodulelar yo‘li
+    populatedPaths() {
+      return [...this.repos.keys()].filter(key => this.enclosingRepo(key) === this.folder).map(key => key.slice(this.folder.length + 1)).sort();
+    }
+
+    isPopulated(path) {
+      return this.repos.has(`${this.folder}/${path}`);
+    }
+
+    // Submodule holati va uning metodlari (o‘qish uchun; papkaga kirilmaydi)
+    submoduleView(path) {
+      const folder = `${this.folder}/${path}`;
+      return Object.assign(Object.create(GitSimulator.prototype), this.repos.get(folder), { repos: this.repos, servers: this.servers, folder });
+    }
+
+    linkFiles() {
+      return Object.keys(this.files).filter(f => linkId(this.files[f]));
+    }
+
+    // Indexdagi (yoki conflictdagi) submodulelar
+    trackedLinks() {
+      return this.trackedFiles().filter(f => linkId(this.indexValue(f) ?? fileIn(this.files, f)));
+    }
+
+    // "libs/ui/" va "./libs/ui" — "libs/ui" submodulesi. Boshqa yo‘llar o‘zgarmaydi
+    linkPath(path) {
+      const clean = (path ?? '').replace(/^(\.\/+)+/, '').replace(/\/+$/, '');
+      return linkId(this.indexValue(clean) ?? fileIn(this.files, clean)) ? clean : path;
+    }
+
+    // Shu fayl qaysi submodule ichida (null — hech qaysi)
+    outerLink(path) {
+      return parentDirs(path).find(dir => linkId(fileIn(this.files, dir))) ?? null;
+    }
+
+    // Snapshotdagi f submodule papkasiga to‘g‘ri kelsa: 'link' — submodulening o‘zi, 'clash' — papkada repozitoriy turibdi, unga fayl yozib bo‘lmaydi
+    overSubmodule(f, value, subs) {
+      if (subs.includes(f)) return value === undefined || linkId(value) ? 'link' : 'clash';
+      return value !== undefined && subs.some(p => f.startsWith(`${p}/`) || p.startsWith(`${f}/`)) ? 'clash' : null;
+    }
+
+    // "libs/ui" dan qaytish yo‘li: "../.."
+    wayBack(path) {
+      return path.split('/').map(() => '..').join('/');
+    }
+
+    // files dagi gitlinkni submodulening hozirgi HEAD iga moslaydi. Har bir buyruqdan keyin chaqiriladi:
+    // shuning uchun switch, merge yoki reset --hard submoduleni surmaydi, u "new commits" bo‘lib ko‘rinadi
+    syncLinks() {
+      const subs = new Map([...this.repos.keys()].map(key => [key, []]));
+      for (const key of this.repos.keys()) subs.get(this.enclosingRepo(key))?.push(key);
+      for (const [folder, inner] of subs) {
+        const state = folder === this.folder ? this : Object.assign(Object.create(GitSimulator.prototype), this.repos.get(folder));
+        for (const f of [...state.staged]) {
+          if (state.removed.has(f)) continue;
+          if (!state.linkIndex.has(f) && linkId(fileIn(state.files, f))) state.linkIndex.set(f, state.files[f]);
+          if (state.linkIndex.has(f) && state.linkIndex.get(f) === fileIn(state.committedFiles, f)) state.unstageFile(f);
+        }
+        const paths = inner.map(key => key.slice(folder.length + 1));
+        for (const f of Object.keys(state.files)) {
+          if (this.overSubmodule(f, state.files[f], paths) === 'clash') delete state.files[f];
+          if (!linkId(state.files[f]) || paths.includes(f) || (state.op && state.op.conflicts.has(f))) continue;
+          // Bo‘sh papka: ichida commit yo‘q, shuning uchun o‘zgargan ham, untracked ham bo‘la olmaydi
+          const value = state.indexValue(f);
+          if (linkId(value)) state.files[f] = value;
+          else delete state.files[f];
+        }
+        inner.forEach((key, i) => {
+          const { head, detached, branches } = this.repos.get(key) || this;
+          state.files[paths[i]] = linkTo(detached ? head : branches[head]);
+        });
+      }
+    }
+
+    // Submodule yozilgan holatdan nimasi bilan farq qiladi ("git status" qavs ichida ko‘rsatadi)
+    linkNotes(path) {
+      if (!this.isPopulated(path)) return [];
+      const sub = this.submoduleView(path);
+      const changes = sub.unstagedChanges();
+      const onlyUntracked = m => m.status === 'untracked' || (m.notes && m.notes.every(note => note === 'untracked content'));
+      const hasUntracked = m => m.status === 'untracked' || (m.notes && m.notes.includes('untracked content'));
+      return [
+        ...(this.files[path] === this.indexValue(path) ? [] : ['new commits']),
+        ...(sub.staged.size || (sub.op && sub.op.conflicts.size) || !changes.every(onlyUntracked) ? ['modified content'] : []),
+        ...(changes.some(hasUntracked) ? ['untracked content'] : [])
+      ];
+    }
+
+    linkDiff(before, after, dirty = false) {
+      return [
+        ...splitLines(before).map(line => ({ cls: 'term-err', text: `-${line}` })),
+        ...splitLines(after).map(line => ({ cls: 'term-ok', text: `+${line}${dirty ? '-dirty' : ''}` }))
+      ];
+    }
+
+    // Yozilayotgan fayl submodule ichida bo‘lsa, o‘sha repozitoriyning fayli o‘zgaradi: { files, name } yoki { error }
+    writeTarget(file) {
+      const links = this.linkFiles();
+      if (links.some(p => p === file || p.startsWith(`${file}/`))) return { error: [{ cls: 'term-err', text: `bash: ${file}: Is a directory` }] };
+      const outer = this.outerLink(file);
+      if (outer === null) return { files: this.files, name: file };
+      if (this.isPopulated(outer)) return this.submoduleView(outer).writeTarget(file.slice(outer.length + 1));
+      return {
+        error: [
+          { cls: 'term-err', text: `error: ${outer} submodulesi hali yuklanmagan, papkasi bo‘sh.` },
+          { cls: 'term-muted', text: 'Avval yuklab oling: git submodule update --init' }
+        ]
+      };
+    }
+
+    insideSubmoduleError(path, link) {
+      return [
+        { cls: 'term-err', text: `fatal: Pathspec '${path}' is in submodule '${link}'` },
+        { cls: 'term-muted', text: `Submodule alohida repozitoriy, uning fayllari ichida turib qo‘shiladi: cd ${this.quoteFolder(link)}` }
+      ];
+    }
+
+    embeddedWarning(path) {
+      return [
+        { cls: 'term-warn', text: `warning: adding embedded git repository: ${path}` },
+        { cls: 'term-muted', text: `.gitmodules da yozuvi yo‘q: boshqalar uni yuklab ola olmaydi. To‘g‘risi: git rm --cached -f ${path} → git submodule add <url> ${path}` }
+      ];
+    }
+
+    // Boshqa commitga o‘tilganda submodule joyida qoladi: haqiqiy Git buni aytmaydi yoki faqat ogohlantiradi
+    linkHints(input, { folder, committed, tracked }) {
+      if (folder !== this.folder || !/^git\s+(switch|checkout|merge|rebase|pull|revert|cherry-pick|bisect|stash|reset\s(.*\s)?--hard)(\s|$)/.test(input)) return [];
+      const isLeft = f => this.isPopulated(f) && !this.isTracked(f);
+      const moved = this.trackedLinks().filter(f => !this.staged.has(f) && !(this.op && this.op.conflicts.has(f))
+        && fileIn(committed, f) !== fileIn(this.committedFiles, f));
+      const behind = moved.filter(f => this.isPopulated(f) && this.files[f] !== this.indexValue(f));
+      const empty = moved.filter(f => !this.isPopulated(f));
+      return [
+        ...tracked.filter(isLeft).map(f => ({ cls: 'term-warn', text: `warning: unable to rmdir '${f}': Directory not empty` })),
+        ...(behind.length ? [{ cls: 'term-muted', text: `Submodule eski commitida qoldi: ${behind.join(', ')}. Yozilgan commitga o‘tkazish: git submodule update` }] : []),
+        ...(empty.length ? [{ cls: 'term-muted', text: `Submodule papkasi hali bo‘sh: ${empty.join(', ')}. Yuklab olish: git submodule update --init` }] : [])
+      ];
+    }
+
+    // Submodule sabab to‘silganda stash yordam bermaydi. null — sabab submodule emas
+    submoduleBlockHint(files) {
+      const path = this.linkFiles().find(p => files.some(f => f === p || f.startsWith(`${p}/`) || p.startsWith(`${f}/`)));
+      if (path === undefined) return null;
+      if (files.includes(path) && (this.staged.has(path) || this.removed.has(path))) {
+        return `Submodule stash qilinmaydi: commit qiling yoki stagingdan oling (git restore --staged ${path}).`;
+      }
+      return `${path} papkasida submodule repozitoriysi turibdi. Uni olib tashlash: ${this.isTracked(path) ? `git submodule deinit -f ${path}` : `git clean -ffd ${path}`}`;
+    }
+
+    // ----- merge -----
+
+    // Ikkala tomon ham submoduleni surgan: biri ikkinchisining davomi bo‘lsa, yangisi olinadi. Natija: { id } yoki { reason }
+    mergeLinks(path, base, ours, theirs) {
+      if (!base) return { reason: 'no merge base' };
+      const kept = this.modules.get(this.moduleAt(path)?.name);
+      const sub = this.isPopulated(path) ? this.submoduleView(path) : kept && Object.assign(Object.create(GitSimulator.prototype), kept);
+      if (!sub) return { reason: 'not checked out' };
+      if ([base, ours, theirs].some(id => !sub.commits.some(c => c.id === id))) return { reason: 'commits not present' };
+      if (!sub.isAncestor(base, ours) || !sub.isAncestor(base, theirs)) return { reason: "commits don't follow merge-base" };
+      if (sub.isAncestor(ours, theirs)) return { id: theirs };
+      return sub.isAncestor(theirs, ours) ? { id: ours } : { reason: '' };
+    }
+
+    linkConflictHint({ file, theirs, reason }) {
+      const finish = `git add ${file} → git ${this.op.type} --continue`;
+      if (!this.isPopulated(file)) {
+        return { cls: 'term-muted', text: `Submodule papkasi bo‘sh: git ${this.op.type} --abort → git submodule update --init → amalni qaytaring` };
+      }
+      const fetch = reason === 'commits not present' ? 'git fetch → ' : '';
+      return { cls: 'term-muted', text: `Hal qilish: cd ${this.quoteFolder(file)} → ${fetch}git merge ${theirs} → cd ${this.wayBack(file)} → ${finish}` };
+    }
+
+    // ----- .gitmodules va .git/modules -----
+
+    // .gitmodules dagi yozuvlar: [{ name, path, url, branch }]
+    gitmodules() {
+      const entries = new Map();
+      let entry = null;
+      for (const line of splitLines(fileIn(this.files, '.gitmodules') ?? fileIn(this.committedFiles, '.gitmodules'))) {
+        const [, name] = line.match(/^\s*\[submodule "(.+)"\]\s*$/) || [];
+        const [, key, value] = line.match(/^\s*(path|url|branch)\s*=\s*(.*?)\s*$/) || [];
+        if (name) entries.set(name, entry = entries.get(name) || { name });
+        else if (/^\s*\[/.test(line)) entry = null;
+        else if (key && entry) entry[key] = value;
+      }
+      return [...entries.values()].filter(e => this.isModuleName(e.name));
+    }
+
+    moduleAt(path) {
+      return this.gitmodules().findLast(e => e.path === path); // git ham oxirgi yozuvni oladi
+    }
+
+    // init qilinganmi. '.' kaliti — git clone --recurse-submodules sozlamasi (submodule.active = .): init siz ham hammasi faol
+    isActive(entry) {
+      return Boolean(entry) && (this.submodules.has(entry.name) || this.submodules.has('.'));
+    }
+
+    isModuleName(name) {
+      return Boolean(name) && name !== '.' && !name.split(/[/\\]/).includes('..');
+    }
+
+    // Bo‘limni yozadi yoki o‘chiradi (entry = null) va .gitmodules ni stage qiladi. Boshqa qatorlarga tegilmaydi
+    editGitmodules(name, entry) {
+      const lines = splitLines(fileIn(this.files, '.gitmodules'));
+      const start = lines.findIndex(line => line.trim() === `[submodule "${name}"]`);
+      const next = lines.findIndex((line, i) => i > start && /^\s*\[/.test(line));
+      const section = entry
+        ? [`[submodule "${name}"]`, ...['path', 'url', 'branch'].filter(key => entry[key]).map(key => `\t${key} = ${entry[key]}`)]
+        : [];
+      if (start === -1) lines.push(...section);
+      else lines.splice(start, (next === -1 ? lines.length : next) - start, ...section);
+      this.files['.gitmodules'] = lines.length ? `${lines.join('\n')}\n` : '';
+      this.stageFile('.gitmodules');
+    }
+
+    // .gitmodules ni o‘zgartirsa bo‘ladimi? null — ha
+    checkGitmodules(staging = false) {
+      const file = '.gitmodules';
+      const fatal = text => [{ cls: 'term-err', text: `fatal: ${text}` }];
+      if (this.op && this.op.conflicts.has(file)) return fatal('Cannot change unmerged .gitmodules, resolve merge conflicts first');
+      const exists = Object.hasOwn(this.files, file);
+      if (!staging && !exists && Object.hasOwn(this.committedFiles, file)) return fatal('please make sure that the .gitmodules file is in the working tree');
+      if (staging && exists && this.isTracked(file) && !this.staged.has(file) && this.files[file] !== this.committedFiles[file]) {
+        return fatal('please stage your changes to .gitmodules or stash them to proceed');
+      }
+      return null;
+    }
+
+    // Submodule papkasi o‘chadi, commitlari va branchlari esa .git/modules da qoladi va keyin qayta ishlatiladi
+    detachModule(path) {
+      if (!this.isPopulated(path)) return;
+      const sub = this.submoduleView(path);
+      sub.populatedPaths().forEach(p => sub.detachModule(p));
+      const state = this.repos.get(sub.folder);
+      this.repos.delete(sub.folder);
+      this.modules.set(state.module, {
+        ...state, files: { ...state.committedFiles }, staged: new Set(), removed: new Set(), linkIndex: new Map(), op: null
+      });
+    }
+
+    attachModule(path, name, state) {
+      const folder = `${this.folder}/${path}`;
+      this.modules.delete(name);
+      this.repos.set(folder, { ...state, module: name, worktrees: [{ folder, locked: null }] });
+      this.files[path] = linkTo(state.detached ? state.head : state.branches[state.head]);
+    }
+
+    // "git rm": papka bilan birga .gitmodules dagi yozuv ham ketadi
+    forgetModule(path) {
+      const entry = this.moduleAt(path);
+      this.detachModule(path);
+      if (!Object.hasOwn(this.files, '.gitmodules')) return [];
+      if (!entry) return [{ cls: 'term-warn', text: `warning: Could not find section in .gitmodules where path=${path}` }];
+      this.editGitmodules(entry.name, null);
+      return [];
+    }
+
+    // ../ui.git — asosiy repozitoriyning remote manziliga nisbatan. Yo‘l tugab qolsa null
+    submoduleUrl(url) {
+      if (!/^\.\.?\//.test(url)) return url;
+      const remote = this.defaultRemote() ?? 'origin';
+      let base = (Object.hasOwn(this.remotes, remote) ? this.remotes[remote] : `~/${this.folder}`).replace(/\/+$/, '');
+      let rest = url;
+      let separator = '/';
+      for (let step; (step = rest.match(/^\.\.?\/+/)); rest = rest.slice(step[0].length)) {
+        if (!step[0].startsWith('..')) continue;
+        const cut = Math.max(base.lastIndexOf('/'), base.lastIndexOf(':'));
+        if (cut < 1 || /^[a-z][a-z+]*:\/*$/i.test(base.slice(0, cut + 1))) return null;
+        separator = base[cut];
+        base = base.slice(0, cut);
+      }
+      return `${base}${separator}${rest}`.replace(/\/+$/, '');
+    }
+
+    // ----- buyruqlar -----
+
+    submoduleCommand(args) {
+      const usages = {
+        add: '[-b <branch>] [-f] [--name <nom>] <url> [<yo‘l>]',
+        status: '[--cached] [--recursive] [<yo‘l>...]',
+        init: '[<yo‘l>...]',
+        update: '[--init] [--remote] [-f] [--checkout | --merge | --rebase] [--recursive] [<yo‘l>...]',
+        deinit: '[-f] (--all | <yo‘l>...)',
+        foreach: "[--recursive] '<buyruq>'",
+        sync: '[--recursive] [<yo‘l>...]'
+      };
+      const at = args.findIndex(a => !['-q', '--quiet'].includes(a));
+      const quiet = at !== 0 && args.length > 0;
+      const words = at === -1 ? [] : args.slice(at);
+      const action = !words.length || words[0] === '--cached' ? 'status' : words[0];
+      const rest = action === words[0] ? words.slice(1) : words;
+      if (!Object.hasOwn(usages, action)) {
+        const known = ['set-branch', 'set-url', 'summary', 'absorbgitdirs'].includes(action);
+        const [head, ...tail] = Object.entries(usages).map(([name, text]) => `git submodule ${name} ${text}`);
+        return [
+          { cls: 'term-err', text: action.startsWith('-') || known
+            ? `error: simulyatorda "git submodule ${action}" qo‘llab-quvvatlanmaydi.`
+            : `error: unknown subcommand: \`${action}'` },
+          { cls: 'term-muted', text: `usage: ${head}` },
+          ...tail.map(text => ({ cls: 'term-muted', text: `   or: ${text}` }))
+        ];
+      }
+      const marker = splitLines(fileIn(this.files, '.gitmodules')).findIndex(line => /^(<{7}|={7}|>{7})( |$)/.test(line));
+      if (marker !== -1) {
+        return [
+          { cls: 'term-err', text: `fatal: bad config line ${marker + 1} in file .gitmodules` },
+          { cls: 'term-muted', text: 'Avval .gitmodules dagi conflictni hal qiling: kerakli qatorlarni echo \'...\' > .gitmodules va >> bilan yozib, git add .gitmodules qiling.' }
+        ];
+      }
+      const usage = [{ cls: 'term-err', text: `usage: git submodule ${action} ${usages[action]}` }];
+      const lines = action === 'add' ? this.submoduleAdd(rest, usage)
+        : action === 'foreach' ? this.submoduleForeach(rest, usage)
+        : this.submoduleAction(action, rest);
+      return quiet ? lines.filter(line => line.cls === 'term-err') : lines;
+    }
+
+    submoduleAction(action, args) {
+      const quiet = { '-q': 'quiet', '--quiet': 'quiet' };
+      const { error, opts, names } = this.parsePathArgs(`submodule ${action}`, args, {
+        status: { ...quiet, '--cached': 'cached', '--recursive': 'recursive' },
+        init: quiet,
+        update: {
+          ...quiet, '--init': 'init', '--remote': 'remote', '--recursive': 'recursive', '-f': 'force', '--force': 'force',
+          '--checkout': 'checkout', '--merge': 'merge', '--rebase': 'rebase'
+        },
+        deinit: { ...quiet, '-f': 'force', '--force': 'force', '--all': 'all' },
+        sync: { ...quiet, '--recursive': 'recursive' }
+      }[action]);
+      if (error) return error;
+      if (action === 'deinit' && opts.includes('all') && names.length) return [{ cls: 'term-err', text: 'error: pathspec and --all are incompatible' }];
+      if (action === 'deinit' && !opts.includes('all') && !names.length) {
+        return [{ cls: 'term-err', text: "fatal: Use '--all' if you really want to deinitialize all submodules" }];
+      }
+      const all = this.trackedLinks();
+      const matches = names.map(name => all.filter(f => matchPath(name.replace(/(.)\/+$/, '$1'), f)));
+      const unknown = matches.findIndex(list => !list.length);
+      if (unknown !== -1) return [{ cls: 'term-err', text: `error: pathspec '${names[unknown]}' did not match any file(s) known to git` }];
+      if (!all.length) {
+        return [
+          { cls: 'term-muted', text: '(submodule yo‘q)' },
+          { cls: 'term-muted', text: 'Qo‘shish: git submodule add https://github.com/jamoa/ui.git libs/ui' }
+        ];
+      }
+      const links = names.length ? all.filter(f => matches.some(list => list.includes(f))) : all;
+      const lines = {
+        status: () => this.submoduleStatus(links, opts),
+        init: () => this.submoduleInit(links).lines,
+        update: () => this.submoduleUpdate(links, opts, { named: names.length > 0 }).lines,
+        deinit: () => this.submoduleDeinit(links, opts),
+        sync: () => this.submoduleSync(links, opts)
+      }[action]();
+      if (opts.includes('quiet')) return lines.filter(line => line.cls === 'term-err');
+      if (lines.length) return lines;
+      return [{ cls: 'term-muted', text: {
+        init: 'Submodule(lar) allaqachon ro‘yxatdan o‘tgan. Yuklab olish: git submodule update',
+        update: links.some(f => this.isActive(this.moduleAt(f)))
+          ? 'Submodule(lar) allaqachon kerakli commitda.'
+          : 'Submodule hali ro‘yxatdan o‘tmagan, shuning uchun hech narsa yuklanmadi. Kerak: git submodule update --init',
+        sync: 'Ro‘yxatdan o‘tgan submodule yo‘q: git submodule init'
+      }[action] ?? '' }];
+    }
+
+    // Boshlangan papkaga nisbatan yo‘l (ichma-ich submodulelar uchun)
+    shownPath(path, root) {
+      return `${this.folder}/${path}`.slice(root.length + 1);
+    }
+
+    submoduleStatus(links, opts, root = this.folder) {
+      const lines = [];
+      for (const path of links) {
+        const shown = this.shownPath(path, root);
+        const entry = this.moduleAt(path);
+        if (!entry) {
+          lines.push({ cls: 'term-err', text: `fatal: no submodule mapping found in .gitmodules for path '${shown}'` });
+          break;
+        }
+        const index = linkId(this.indexValue(path));
+        if (this.op && this.op.conflicts.has(path)) {
+          lines.push({ cls: 'term-err', text: `U0000000 ${shown}` });
+          continue;
+        }
+        if (!this.isActive(entry) || !this.isPopulated(path)) {
+          lines.push({ cls: 'term-muted', text: `-${index} ${shown}` });
+          continue;
+        }
+        const sub = this.submoduleView(path);
+        const head = sub.getHeadCommitId();
+        const id = opts.includes('cached') ? index : head;
+        const name = sub.describeCommit(id);
+        lines.push({ cls: head === index ? '' : 'term-warn', text: `${head === index ? ' ' : '+'}${id} ${shown}${name ? ` (${name})` : ''}` });
+        if (opts.includes('recursive')) lines.push(...this.inRepo(sub.folder, () => this.submoduleStatus(this.trackedLinks(), opts, root)));
+      }
+      if (root !== this.folder) return lines;
+      const has = sign => lines.some(line => line.text[0] === sign);
+      return [
+        ...lines,
+        ...(has('-') ? [{ cls: 'term-muted', text: '"-" — hali yuklanmagan: git submodule update --init' }] : []),
+        ...(has('+') ? [{ cls: 'term-muted', text: '"+" — yozilgan commitda emas. Yangisini yozish: git add <yo‘l>, yozilganiga qaytish: git submodule update' }] : [])
+      ];
+    }
+
+    // git describe: tag, bo‘lmasa branch nomi yoki undan keyingi commitlar soni
+    describeCommit(id) {
+      if (!this.commits.some(c => c.id === id)) return null;
+      const past = this.ancestors(id);
+      const nearest = refs => refs
+        .filter(([, tip]) => past.has(tip))
+        .map(([name, tip]) => ({ name, ahead: past.size - this.ancestors(tip).size }))
+        .reduce((best, ref) => (best && best.ahead <= ref.ahead ? best : ref), null);
+      const text = ({ name, ahead }) => (ahead ? `${name}-${ahead}-g${id}` : name);
+      const list = (refs, prefix = '') => Object.keys(refs).sort().map(name => [`${prefix}${name}`, refs[name]]);
+      const tag = nearest(list(this.tags));
+      if (tag) return text(tag);
+      const head = Object.hasOwn(this.remotes, 'origin') && `origin/${this.serverOf('origin')?.head}`;
+      const remoteHead = head && Object.hasOwn(this.tracking, head) ? [['remotes/origin/HEAD', this.tracking[head]]] : [];
+      const ref = nearest([...list(this.branches, 'heads/'), ...remoteHead, ...list(this.tracking, 'remotes/')]);
+      return ref ? text(ref) : id;
+    }
+
+    submoduleInit(links, root = this.folder) {
+      const lines = [];
+      for (const path of links) {
+        const shown = this.shownPath(path, root);
+        const entry = this.moduleAt(path);
+        if (entry && this.submodules.has(entry.name)) continue;
+        const url = entry?.url && this.submoduleUrl(entry.url);
+        if (!url) {
+          return { failed: true, lines: [...lines, { cls: 'term-err', text: `fatal: No url found for submodule path '${shown}' in .gitmodules` }] };
+        }
+        this.submodules.set(entry.name, url);
+        lines.push({ cls: '', text: `Submodule '${entry.name}' (${url}) registered for path '${shown}'` });
+      }
+      return { failed: false, lines };
+    }
+
+    submoduleUpdate(links, opts, { root = this.folder, named = false } = {}) {
+      const has = o => opts.includes(o);
+      const lines = [];
+      if (has('init')) {
+        const res = this.submoduleInit(links, root);
+        if (res.failed) return res;
+        lines.push(...res.lines);
+      }
+      let failed = false;
+      for (const path of links) {
+        const shown = this.shownPath(path, root);
+        const entry = this.moduleAt(path);
+        if (this.op && this.op.conflicts.has(path)) {
+          lines.push({ cls: 'term-warn', text: `Skipping unmerged submodule ${shown}` });
+          continue;
+        }
+        if (!this.isActive(entry)) {
+          if (named) lines.push(...[`Submodule path '${shown}' not initialized`, "Maybe you want to use 'update --init'?"].map(text => ({ cls: 'term-warn', text })));
+          continue;
+        }
+        const res = this.updateModule(path, entry, opts, shown);
+        lines.push(...res.lines);
+        failed = failed || res.failed;
+        if (res.fatal) return { failed, lines };
+        if (res.failed || !has('recursive')) continue;
+        if (has('remote') && this.isInsideItself(path)) {
+          lines.push({ cls: 'term-warn', text: `${shown} o‘zini o‘z ichiga olgan repozitoriy: --remote --recursive cheksiz davom etardi, shuning uchun shu yerda to‘xtatildi.` });
+          continue;
+        }
+        const inner = this.inRepo(`${this.folder}/${path}`, () => this.submoduleUpdate(this.trackedLinks(), opts, { root }));
+        lines.push(...inner.lines);
+        if (inner.failed) return { failed: true, lines };
+      }
+      return { failed, lines };
+    }
+
+    // Submodule serveri uni o‘rab turgan repozitoriylardan birining serveri bilan bir xilmi
+    isInsideItself(path) {
+      const serverAtFolder = folder => {
+        const view = Object.assign(Object.create(GitSimulator.prototype), this.repos.get(folder) || this, { servers: this.servers });
+        return view.serverOf(view.defaultRemote() ?? 'origin');
+      };
+      const server = serverAtFolder(`${this.folder}/${path}`);
+      for (let folder = this.folder; folder !== null; folder = this.enclosingRepo(folder)) {
+        if (server && serverAtFolder(folder) === server) return true;
+      }
+      return false;
+    }
+
+    // Bitta submoduleni yuklaydi (kerak bo‘lsa) va yozilgan commitga o‘tkazadi
+    updateModule(path, entry, opts, shown) {
+      const has = o => opts.includes(o);
+      const folder = `${this.folder}/${path}`;
+      const fatal = (lines, text, ...hints) => ({
+        failed: true, fatal: true, lines: [...lines, { cls: 'term-err', text: `fatal: ${text}` }, ...hints.map(hint => ({ cls: 'term-muted', text: hint }))]
+      });
+      const lines = [];
+      const fresh = !this.isPopulated(path);
+      if (fresh) {
+        const url = this.submodules.get(entry.name) ?? this.submoduleUrl(entry.url ?? '');
+        const opened = this.openModule(path, entry.name, url ?? '', shown);
+        if (opened.error) return { failed: true, fatal: true, lines: opened.error };
+        lines.push(...opened.lines);
+      }
+      const recorded = linkId(this.indexValue(path));
+      return this.inRepo(folder, () => {
+        let target = recorded;
+        const remote = this.defaultRemote() ?? 'origin';
+        const server = this.serverOf(remote);
+        if (has('remote')) {
+          const { error, lines: fetched } = this.fetchFrom(remote, [], false);
+          if (error) return fatal([...lines, ...error], `Unable to fetch in submodule path '${shown}'`);
+          lines.push(...fetched);
+          const ref = `${remote}/${entry.branch ?? server.head ?? 'HEAD'}`;
+          if (!Object.hasOwn(this.tracking, ref)) return fatal(lines, `Unable to find refs/remotes/${ref} revision in submodule path '${shown}'`);
+          target = this.tracking[ref];
+        } else if (!this.commits.some(c => c.id === target)) {
+          const { error, lines: fetched } = this.fetchFrom(remote, [], false);
+          if (error) return fatal([...lines, ...error], `Unable to fetch in submodule path '${shown}'`);
+          lines.push(...fetched);
+          // Branchda yo‘q, lekin serverda bor commit (masalan, push --force dan keyin) hash bo‘yicha olinadi
+          if (server.commits.some(c => c.id === target)) this.commits.push(...this.receiveCommits(server, this.commits, [target]));
+          if (!this.commits.some(c => c.id === target)) {
+            return fatal(
+              [...lines, { cls: 'term-err', text: `fatal: remote error: upload-pack: not our ref ${target}` }],
+              `Fetched in submodule path '${shown}', but it did not contain ${target}. Direct fetching of that commit failed.`,
+              `Asosiy repozitoriyda ${target} yozilgan, lekin submodule serverida bunday commit yo‘q: uni yozgan odam push qilmagan.`,
+              `Yechim: o‘sha commit turgan nusxada cd ${this.quoteFolder(path)} → git push origin HEAD:<branch>, keyin bu yerda git submodule update`
+            );
+          }
+        }
+        if (this.getHeadCommitId() === target && !fresh && !has('force')) return { failed: false, lines };
+        const mode = fresh ? 'checkout' : opts.filter(o => ['checkout', 'merge', 'rebase'].includes(o)).pop() ?? 'checkout';
+        const moved = this.moveModule(mode, target, has('force'));
+        const [verb, past] = { checkout: ['checkout', 'checked out'], merge: ['merge', 'merged in'], rebase: ['rebase', 'rebased into'] }[mode];
+        if (moved.failed) {
+          const res = fatal([...lines, ...moved.lines], `Unable to ${verb} '${target}' in submodule path '${shown}'`);
+          return { ...res, fatal: mode !== 'checkout' };
+        }
+        lines.push(...moved.lines, { cls: 'term-ok', text: `Submodule path '${shown}': ${past} '${target}'` });
+        if (moved.left) lines.push({ cls: 'term-muted', text: `Submodule endi branchda emas (detached HEAD). Oldingi commitlari ${moved.left} branchida turibdi: cd ${this.quoteFolder(path)} → git switch ${moved.left}` });
+        return { failed: false, lines };
+      });
+    }
+
+    // Joriy papkadagi submoduleni target commitga o‘tkazadi. left — tark etilgan, target dan oldinda turgan branch
+    moveModule(mode, target, force) {
+      if (this.op && !force) return { failed: true, lines: this.pausedOpError() };
+      if (mode !== 'checkout') {
+        const lines = mode === 'rebase'
+          ? this.startRebase(target, { target })
+          : this.mergeCommit(target, { source: target, message: `Merge commit '${target}'${this.mergeInto()}`, action: `merge ${target}` });
+        return { failed: Boolean(this.op) || !this.isAncestor(target, this.getHeadCommitId()), lines };
+      }
+      const { snapshot } = this.getCommit(target);
+      const subs = this.populatedPaths();
+      const dirty = force ? Object.keys(snapshot).filter(f => this.overSubmodule(f, snapshot[f], subs) === 'clash') : this.findOverwritten(snapshot);
+      if (dirty.length) return { failed: true, lines: this.overwriteError('checkout', dirty) };
+      if (force) {
+        this.files = { ...this.untrackedFiles(), ...this.committedFiles };
+        this.clearStaged();
+        this.op = null;
+      }
+      const left = !this.detached && !this.isAncestor(this.branches[this.head], target) ? this.head : null;
+      this.moveTree(snapshot);
+      this.head = target;
+      this.detached = true;
+      this.reflog.unshift({ head: target, action: `checkout: moving to ${target}` });
+      return { failed: false, lines: [], left };
+    }
+
+    // Submodule papkasini to‘ldiradi: .git/modules da saqlangan nusxadan yoki serverdan clone qilib. Natija: { lines } yoki { error }
+    openModule(path, name, url, shown) {
+      const folder = `${this.folder}/${path}`;
+      const cloning = { cls: '', text: `Cloning into '~/${folder}'...` };
+      const kept = this.modules.get(name);
+      const failed = lines => ({ error: [cloning, ...lines, { cls: 'term-err', text: `fatal: clone of '${url}' into submodule path '${shown}' failed` }] });
+      const depth = parentDirs(folder).filter(dir => this.repos.has(dir)).length;
+      if (depth > MAX_SUBMODULE_DEPTH || this.repos.size >= MAX_FOLDERS) {
+        return failed([{ cls: 'term-err', text: `error: simulyatorda submodulelar ${MAX_SUBMODULE_DEPTH} qavatdan chuqur va jami papkalar ${MAX_FOLDERS} tadan ko‘p bo‘lmaydi.` }]);
+      }
+      if (Object.keys(this.files).some(f => f.startsWith(`${path}/`) || path.startsWith(`${f}/`))) {
+        return failed([{ cls: 'term-err', text: `fatal: destination path '${path}' already exists and is not an empty directory.` }]);
+      }
+      if (kept) {
+        this.attachModule(path, name, kept);
+        return { lines: [] };
+      }
+      const { error, state } = this.cloneState({ url, folder, remote: 'origin' });
+      if (error) return failed(error);
+      this.attachModule(path, name, state);
+      return { lines: [cloning, { cls: 'term-ok', text: 'done.' }] };
+    }
+
+    submoduleAdd(args, usage) {
+      const opts = { force: false };
+      const names = [];
+      for (let i = 0; i < args.length; i++) {
+        const [, flag, inline] = args[i].match(/^(--[^=]+)=(.*)$/) || args[i].match(/^(-b)(.+)$/) || [null, args[i]];
+        if (!flag.startsWith('-')) names.push(args[i]);
+        else if (flag === '--') names.push(...args.splice(i + 1));
+        else if (['-f', '--force'].includes(flag)) opts.force = true;
+        else if (['-q', '--quiet'].includes(flag)) continue;
+        else if (['-b', '--branch', '--name'].includes(flag)) {
+          const value = inline ?? args[++i];
+          if (!value) return [{ cls: 'term-err', text: `error: ${flag} requires a value` }, ...usage];
+          opts[flag === '--name' ? 'name' : 'branch'] = value;
+        } else return this.unsupportedOption('submodule add', args[i]);
+      }
+      if (!names.length || names.length > 2) return usage;
+      const fatal = (text, ...hints) => [{ cls: 'term-err', text: `fatal: ${text}` }, ...hints.map(hint => ({ cls: 'term-muted', text: hint }))];
+      const [url, given = url.replace(/\/+$/, '').replace(/\.git$/, '').split(/[/:]/).pop()] = names;
+      const { force, branch } = opts;
+
+      const parts = [];
+      const outside = `${given}: '${given}' is outside repository at '~/${this.folder}'`;
+      if (/^([/\\~]|[a-z]:[/\\])/i.test(given)) return fatal(outside);
+      for (const part of given.split('/')) {
+        if (part === '..' && !parts.length) return fatal(outside);
+        if (part === '..') parts.pop();
+        else if (part && part !== '.') parts.push(part);
+      }
+      const path = parts.join('/');
+      if (parts.some(part => ['.git', '__proto__'].includes(part)) || /[\\"]/.test(given)) return fatal(`invalid path '${given}'`);
+      if (!/^\.\.?\//.test(url) && !/^([/~]|[a-z]:[/\\])/i.test(url) && this.serverKey(url) === null) {
+        return fatal(`repo URL: '${url}' must be absolute or begin with ./|../`, 'Masalan: git submodule add https://github.com/jamoa/ui.git libs/ui');
+      }
+      const refused = this.checkGitmodules();
+      if (refused) return refused;
+
+      const outer = this.outerLink(path);
+      if (outer) return this.insideSubmoduleError(path, outer);
+      const tracked = this.trackedFiles();
+      const taken = tracked.includes(path) || tracked.some(f => f.startsWith(`${path}/`));
+      if (taken && !(force && linkId(this.indexValue(path)))) {
+        return fatal(`'${path}' already exists in the index${force ? ' and is not a submodule' : ''}`, ...(linkId(this.indexValue(path)) ? [] : [`Bu yo‘lda kuzatuvdagi fayl bor. Avval: git rm -r ${path} → git commit`]));
+      }
+      const exists = this.isPopulated(path);
+      if (taken && !exists && Object.hasOwn(this.files, path)) {
+        return fatal(`'${path}' already exists and is not a valid git repo`, `Submodule allaqachon bor, faqat papkasi bo‘sh: git submodule update --init ${path}`);
+      }
+      const isUsed = f => f === path || f.startsWith(`${path}/`) || path.startsWith(`${f}/`);
+      if (!path || (!exists && Object.keys(this.files).some(f => isUsed(f) && !linkId(this.files[f])) ) || this.linkFiles().some(f => f.startsWith(`${path}/`))) {
+        return fatal(`'${path || given}' already exists and is not a valid git repo`);
+      }
+      const name = opts.name ?? path;
+      if (!this.isModuleName(name) || /["\\]/.test(name)) return fatal(`'${name}' is not a valid submodule name`);
+      const old = this.gitmodules().find(e => e.name === name);
+      const active = this.populatedPaths().find(p => p !== path && this.submoduleView(p).module === name);
+      const usedBy = old && old.path !== path ? old.path : active;
+      if (usedBy !== undefined) return fatal(`submodule name '${name}' already used for path '${usedBy}'`, 'Boshqa nom bering: git submodule add --name <nom> <url> <yo‘l>');
+      if (branch !== undefined && !this.isRefName(branch)) return fatal(`'${branch}' is not a valid branch name`);
+      const ignored = !force && this.ignoreLookup()(path, true);
+      if (ignored && !ignored.rule.negate) {
+        return [
+          { cls: 'term-err', text: 'The following paths are ignored by one of your .gitignore files:' },
+          { cls: 'term-err', text: ignored.path },
+          { cls: 'term-muted', text: 'hint: Use -f if you really want to add them.' }
+        ];
+      }
+      const address = this.submoduleUrl(url);
+      if (address === null) return fatal(`cannot strip one component off url '${this.remotes[this.defaultRemote()] ?? ''}'`);
+
+      const lines = [];
+      const kept = this.modules.get(name);
+      if (exists) {
+        lines.push({ cls: '', text: `Adding existing repo at '${path}' to the index` });
+      } else {
+        if (kept && !force) {
+          const [remote] = Object.keys(kept.remotes);
+          return [
+            ...fatal(`A git directory for '${name}' is found locally with remote(s):`),
+            { cls: 'term-err', text: `  ${remote ?? 'origin'}\t${kept.remotes[remote] ?? '-'}` },
+            { cls: 'term-muted', text: `Oldingi nusxasi .git/modules da saqlangan. Uni qayta ishlatish: git submodule add --force ${url} ${path}` },
+            { cls: 'term-muted', text: 'Boshqa repozitoriy kerak bo‘lsa, boshqa nom bering: --name <nom>' }
+          ];
+        }
+        if (kept) lines.push({ cls: '', text: `Reactivating local git directory for submodule '${name}'` });
+        const noBranch = fatal(`'origin/${branch}' is not a commit and a branch '${branch}' cannot be created from it`)
+          .concat(fatal(`unable to checkout submodule '${path}'`));
+        const key = this.serverKey(address);
+        if (branch && !kept && key !== null) {
+          if (!this.servers.has(key)) this.servers.set(key, this.sampleServer(key.split('/').pop()));
+          const { head, branches } = this.servers.get(key);
+          if (head && !Object.hasOwn(branches, branch)) return noBranch;
+        }
+        if (branch && kept && !Object.hasOwn(kept.tracking, `origin/${branch}`)) return noBranch;
+        const opened = this.openModule(path, name, address, path);
+        if (opened.error) return opened.error;
+        lines.push(...opened.lines);
+        if (branch) {
+          this.inRepo(`${this.folder}/${path}`, () => {
+            const { id, snapshot } = this.getCommit(this.tracking[`origin/${branch}`]);
+            this.createBranch(branch, { id }, `origin/${branch}`);
+            this.moveTree(snapshot);
+            this.head = branch;
+            this.detached = false;
+            this.reflog.unshift({ head: id, action: `checkout: moving to ${branch}` });
+          });
+          this.files[path] = linkTo(this.submoduleView(path).getHeadCommitId());
+        }
+      }
+      this.submodules.set(name, address);
+      this.editGitmodules(name, { ...old, path, url, ...(branch && { branch }) });
+      this.stageFile(path);
+      return [
+        ...lines,
+        { cls: 'term-ok', text: `Stagingga qo‘shildi: .gitmodules va ${path}` },
+        { cls: 'term-muted', text: `Saqlash: git commit -m "xabar". Submodule ichiga kirish: cd ${this.quoteFolder(path)}` }
+      ];
+    }
+
+    submoduleDeinit(links, opts) {
+      const lines = [];
+      for (const path of links) {
+        const entry = this.moduleAt(path);
+        if (!entry) continue;
+        if (!opts.includes('force') && (this.staged.has(path) || this.linkNotes(path).length)) {
+          return [
+            ...lines,
+            { cls: 'term-err', text: `fatal: Submodule work tree '${path}' contains local modifications; use '-f' to discard them` },
+            { cls: 'term-muted', text: `Avval ichidagi ishni saqlang: cd ${this.quoteFolder(path)}. Commitlar .git/modules da qoladi, commit qilinmagan o‘zgarish esa yo‘qoladi.` }
+          ];
+        }
+        this.detachModule(path);
+        lines.push({ cls: 'term-warn', text: `Cleared directory '${path}'` });
+        if (this.submodules.delete(entry.name)) lines.push({ cls: '', text: `Submodule '${entry.name}' (${entry.url ?? ''}) unregistered for path '${path}'` });
+      }
+      return lines.length ? lines : [{ cls: 'term-muted', text: '.gitmodules da bu submodule uchun yozuv yo‘q.' }];
+    }
+
+    submoduleSync(links, opts, root = this.folder) {
+      const lines = [];
+      for (const path of links) {
+        const entry = this.moduleAt(path);
+        const url = entry?.url && this.submoduleUrl(entry.url);
+        if (!url || !this.isActive(entry)) continue;
+        lines.push({ cls: '', text: `Synchronizing submodule url for '${this.shownPath(path, root)}'` });
+        this.submodules.set(entry.name, url);
+        if (!this.isPopulated(path)) continue;
+        this.inRepo(`${this.folder}/${path}`, () => {
+          this.remotes[this.defaultRemote() ?? 'origin'] = url;
+          if (opts.includes('recursive')) lines.push(...this.submoduleSync(this.trackedLinks(), opts, root));
+        });
+      }
+      return lines;
+    }
+
+    submoduleForeach(args, usage) {
+      let recursive = false;
+      let start = 0;
+      for (; start < args.length && args[start].startsWith('-'); start++) {
+        if (args[start] === '--recursive') recursive = true;
+        else if (!['-q', '--quiet'].includes(args[start])) return this.unsupportedOption('submodule foreach', args[start]);
+      }
+      const words = args.slice(start);
+      const command = (words.length === 1 ? words[0] : words.map(w => (/[\s"']/.test(w) ? (w.includes('"') ? `'${w}'` : `"${w}"`) : w)).join(' ')).trim();
+      const [, single, lenient] = command.match(/^([^]*?)(\s*\|\|\s*(?::|true))?$/);
+      if (/&&|\|\||[;|]/.test(single.replace(/"[^"]*"|'[^']*'/g, ''))) {
+        return [
+          { cls: 'term-err', text: 'error: simulyatorda foreach bir vaqtda faqat bitta buyruqni bajaradi ("&&", ";" va "|" yo‘q).' },
+          ...usage
+        ];
+      }
+      if (/^(git\s+)?clear$/.test(single)) return usage;
+      if (!this.trackedLinks().length) return [{ cls: 'term-muted', text: '(submodule yo‘q)' }];
+      return this.foreachModule(single, { recursive, lenient: Boolean(lenient), root: this.folder }).lines;
+    }
+
+    foreachModule(command, { recursive, lenient, root }) {
+      const lines = [];
+      const outer = this.folder;
+      for (const path of this.trackedLinks()) {
+        const shown = this.shownPath(path, root);
+        const entry = this.moduleAt(path);
+        if (!entry) return { failed: true, lines: [...lines, { cls: 'term-err', text: `fatal: No url found for submodule path '${shown}' in .gitmodules` }] };
+        if (!this.isPopulated(path)) continue;
+        lines.push({ cls: 'term-muted', text: `Entering '${shown}'` });
+        const values = { name: entry.name, sm_path: path, path, displaypath: shown, sha1: linkId(this.indexValue(path) ?? this.files[path]), toplevel: `~/${outer}` };
+        const text = command.replace(/\$(\w+)|\$\{(\w+)\}/g, (all, a, b) => (Object.hasOwn(values, a ?? b) ? values[a ?? b] : all));
+        const output = this.inRepo(`${outer}/${path}`, () => {
+          const [, plain] = text.match(/^echo\s+([^>]*)$/) || [];
+          if (plain !== undefined) return [{ cls: '', text: this.tokenize(plain).join(' ') }];
+          return !text || text === 'true' || text === ':' ? [] : this.run(text).lines;
+        });
+        this.syncLinks();
+        lines.push(...output);
+        // status, diff va show qizil qatorni xato uchun emas, o‘zgarish uchun ham chiqaradi
+        const reads = /^git\s+(status|diff|show|submodule)(\s|$)/.test(text);
+        const failed = output.some(l => (l.cls === 'term-err' && (!reads || /^(fatal|error|usage)/.test(l.text))) || l.text.startsWith('Hech narsa stage qilinmagan'));
+        if (failed && !lenient) return { failed, lines: [...lines, { cls: 'term-err', text: `fatal: run_command returned non-zero status for ${shown}` }] };
+        if (!recursive || !this.isPopulated(path)) continue;
+        const inner = this.inRepo(`${outer}/${path}`, () => this.foreachModule(command, { recursive, lenient, root }));
+        lines.push(...inner.lines);
+        if (inner.failed) return { failed: true, lines };
+      }
+      return { failed: false, lines };
     }
 
     // ---------- teammate, fetch, pull, push ----------
@@ -2533,6 +3584,13 @@
       for (let n = 1; !file; n++) {
         const name = `hamkasb-${n}.js`;
         if (!(name in this.files) && !all.some(c => name in c.snapshot)) file = name;
+      }
+      const link = Object.keys(snapshot).find(p => linkId(snapshot[p]) && (p === file || file.startsWith(`${p}/`) || p.startsWith(`${file}/`)));
+      if (link) {
+        return [
+          { cls: 'term-err', text: `error: ${link} — submodule, hamkasb bu yo‘lga fayl yoza olmaydi.` },
+          { cls: 'term-muted', text: `Submodulega commit yuborish: cd ${this.quoteFolder(link)} → teammate` }
+        ];
       }
       const exists = Object.hasOwn(snapshot, file);
       if (text === undefined) text = exists ? `${snapshot[file].replace(/\n?$/, '\n')}// hamkasb yangiladi\n` : `// ${file}\n`;
@@ -2677,8 +3735,8 @@
         ];
       }
       if (strategy === 'rebase') {
-        const unstaged = this.getModifiedFiles().some(m => m.status === 'modified' && !this.staged.has(m.file));
-        if (unstaged || this.staged.size) {
+        const unstaged = this.modifiedFiles().length > 0;
+        if (unstaged || this.stagedFiles().length) {
           return [
             { cls: 'term-err', text: `error: cannot pull with rebase: ${unstaged ? 'You have unstaged changes.' : 'Your index contains uncommitted changes.'}` },
             { cls: 'term-err', text: 'error: Please commit or stash them.' }
@@ -3045,8 +4103,12 @@
       });
       this.op.conflicts = new Set(names);
       return [
-        ...res.conflicts.map(c => ({ cls: 'term-err', text: `CONFLICT (${c.kind}): Merge conflict in ${c.file}` })),
-        ...res.conflicts.flatMap(({ file }) => {
+        ...res.conflicts.flatMap(c => [
+          ...(c.kind === 'submodule' ? [{ cls: 'term-err', text: `Failed to merge submodule ${c.file}${c.reason && ` (${c.reason})`}` }] : []),
+          { cls: 'term-err', text: `CONFLICT (${c.kind}): Merge conflict in ${c.file}` }
+        ]),
+        ...res.conflicts.flatMap(({ file, theirs }) => {
+          if (theirs) return [`HEAD: ${linkId(res.snapshot[file])}`, `${this.op.type}: ${theirs}`].map(text => ({ cls: 'term-warn', text: `    ${text}` }));
           // HEAD dagi matn o‘zgarmagani uchun git o‘chirib qo‘yilgan faylni ishchi papkaga qaytarmaydi
           const missing = !Object.hasOwn(this.files, file);
           return [
@@ -3054,7 +4116,13 @@
             ...(missing ? res.snapshot : this.files)[file].split('\n').map(text => ({ cls: 'term-warn', text: `    ${text}` }))
           ];
         }),
-        { cls: 'term-muted', text: `Hal qilish: echo "matn" > ${names[0]} → git add ${names[0]} → git ${this.op.type} --continue` },
+        ...res.conflicts.filter(c => c.theirs).map(c => this.linkConflictHint(c)),
+        ...res.conflicts.filter(c => !c.theirs).slice(0, 1).map(({ file }) => ({
+          cls: 'term-muted',
+          text: linkId(fileIn(res.snapshot, file))
+            ? `Hal qilish: git add ${file} (submodule qoladi) yoki git rm ${file} → git ${this.op.type} --continue`
+            : `Hal qilish: echo "matn" > ${file} → git add ${file} → git ${this.op.type} --continue`
+        })),
         { cls: 'term-muted', text: `Bekor qilish: git ${this.op.type} --abort` }
       ];
     }
@@ -3075,7 +4143,7 @@
               { cls: 'term-muted', text: `Saqlash: git add ${files[0]} → git commit -m "xabar" → git ${this.op.type} --continue` },
               { cls: 'term-muted', text: `Fayldan voz kechish: git add ${files[0]} → git ${this.op.type} --abort` }
             ]
-          : [{ cls: 'term-muted', text: 'Avval commit yoki stash qiling.' }])
+          : [{ cls: 'term-muted', text: this.submoduleBlockHint(files) || 'Avval commit yoki stash qiling.' }])
       ];
     }
 
@@ -3337,7 +4405,9 @@
       if (type === 'rebase') {
         const { snapshot } = this.getCommit(op.origHead);
         const untracked = this.untrackedFiles();
-        const lost = Object.keys(untracked).filter(f => f in snapshot && snapshot[f] !== untracked[f]);
+        const lost = Object.keys(untracked).filter(f => f in snapshot && snapshot[f] !== untracked[f] && !linkId(untracked[f]));
+        const subs = this.populatedPaths();
+        lost.push(...Object.keys(snapshot).filter(f => this.overSubmodule(f, snapshot[f], subs) === 'clash'));
         if (lost.length) return this.overwriteError('rebase --abort', lost);
         this.detached = !op.branch;
         this.head = op.branch || op.origHead;
@@ -3354,7 +4424,7 @@
         }
         // Pauza paytida "git rm --cached" qilingan fayl endi untracked: uning mazmuni boshqa joyda saqlanmagan
         const own = new Set((op.origStaged || []).map(([f]) => f));
-        const untracked = [...this.removed].find(f => f in this.files && this.files[f] !== this.committedFiles[f] && !own.has(f));
+        const untracked = [...this.removed].find(f => f in this.files && this.files[f] !== this.committedFiles[f] && !own.has(f) && !linkId(this.files[f]));
         if (untracked !== undefined) {
           return [
             { cls: 'term-err', text: `error: Untracked working tree file '${untracked}' would be overwritten by merge.` },
@@ -3379,7 +4449,7 @@
       // Amaldan oldin stage qilingan fayllar qaytariladi; pauza paytida foydalanuvchi tahrirlagani saqlanadi
       (op.origStaged || []).forEach(([f, content, wasRemoved]) => {
         const expected = op.written.has(f) ? op.written.get(f) : content;
-        const edited = !op.conflicted.has(f) && filesBefore[f] !== expected;
+        const edited = !op.conflicted.has(f) && filesBefore[f] !== expected && !linkId(content);
         const result = edited ? filesBefore[f] : content;
         if (result === undefined) delete this.files[f];
         else this.files[f] = result;
@@ -3407,7 +4477,7 @@
         return this.op ? [...lines, ...this.runCherryPick()] : lines;
       }
       if (type === 'rebase') {
-        const unstaged = this.getModifiedFiles().filter(m => m.status === 'modified' && !this.staged.has(m.file));
+        const unstaged = this.modifiedFiles();
         if (unstaged.length) return this.overwriteError('rebase', unstaged.map(m => m.file));
         if (this.staged.size && !this.op.message) return this.stagedLeftoverError();
         this.op.action = 'rebase';
@@ -3431,7 +4501,10 @@
         const ours = this.stagedSnapshot();
         const res = this.mergeSnapshots(parent ? parent.snapshot : {}, ours, c.snapshot, `${c.id} (${c.message})`);
         const changed = this.changedFiles(ours, res.snapshot);
+        const subs = this.populatedPaths();
         const dirty = changed.filter(f => {
+          const kind = this.overSubmodule(f, res.snapshot[f], subs);
+          if (kind) return kind === 'clash';
           if (!(f in this.files) || this.files[f] === ours[f]) return false;
           return f in ours || this.files[f] !== res.snapshot[f];
         });
