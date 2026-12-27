@@ -34,9 +34,9 @@ Qo'llab-quvvatlanadigan buyruqlar:
 | Guruh | Buyruqlar |
 |---|---|
 | Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `cd`, `clear`, `help` |
-| Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `commit` |
+| Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `rm`, `commit` |
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
-| Bekor qilish | `git reset`, `revert`, `stash` |
+| Bekor qilish | `git reset`, `revert`, `stash`, `clean` |
 | Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `teammate` |
 | Tarix | `git log`, `show`, `blame`, `reflog`, `tag`, `bisect` |
 
@@ -50,6 +50,7 @@ Haqiqiy Git'dan farqlari:
 
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
+- Faqat ildizdagi `.gitignore` o'qiladi (`*`, `?`, `[abc]`, `**`, `papka/`, `/yo'l`, `!istisno`). Papka ichidagi `.gitignore` va `.git/info/exclude` hisobga olinmaydi. Ignore qilingan fayl ustidan yozib yuboradigan `switch`, `merge` va `pull` rad etiladi, haqiqiy Git esa uni ogohlantirmasdan almashtiradi.
 - Merge commitda `git show` birlashgan (`diff --cc`) ko'rinish o'rniga birinchi parentga nisbatan diffni chiqaradi.
 - Faylda bir xil qatorlar takrorlansa, `git show` va `git blame` o'zgarish chegarasini haqiqiy Git'dan boshqa qatorda ko'rsatishi mumkin.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.

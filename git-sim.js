@@ -25,7 +25,7 @@
 
   // Har bir papkada (repozitoriyda) alohida saqlanadigan holat. Serverlar va buyruqlar tarixi esa umumiy
   const REPO_FIELDS = [
-    'head', 'detached', 'branches', 'branchColors', 'tags', 'files', 'committedFiles', 'staged', 'stashes',
+    'head', 'detached', 'branches', 'branchColors', 'tags', 'files', 'committedFiles', 'staged', 'removed', 'stashes',
     'op', 'bisect', 'reflog', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream'
   ];
 
@@ -176,6 +176,62 @@
     return [...lines, summary].map(text => ({ cls: '', text }));
   }
 
+  // ---------- Yo‘l namunalari (git rm, git clean va .gitignore) ----------
+
+  // star va one — "*" va "?" ning regex ko‘rinishi
+  const globSource = (glob, star, one) => glob.replace(/\*+|\?|\[[!^]?[^\]\\]+\]|\\?[^]/g, token => {
+    if (token[0] === '*') return star;
+    if (token === '?') return one;
+    if (token[0] === '[' && token.length > 1) return token.replace(/^\[!/, '[^');
+    return token[token.length - 1].replace(/[\\^$.*+?()[\]{}|/]/, '\\$&');
+  });
+
+  function globRegex(source) {
+    try {
+      return new RegExp(`^${source}$`);
+    } catch {
+      return /(?!)/; // noto‘g‘ri namuna ([z-a]) hech narsaga mos kelmaydi
+    }
+  }
+
+  // Buyruqda yozilgan yo‘l: fayl, papka yoki namuna. Git pathspecida "*" va "?" "/" ga ham mos keladi.
+  // Natija: 'path' (yo‘lning o‘zi yoki namuna), 'inside' (yozilgan papka ichida) yoki null
+  function matchPath(spec, path, isDir = false) {
+    const clean = spec.replace(/^(\.\/+)+/, '');
+    const name = clean.replace(/\/+$/, '');
+    if (name === '' || name === '.' || path.startsWith(`${name}/`)) return 'inside';
+    if (clean !== name && !isDir) return null;
+    if (path === name) return 'path';
+    // Git papkani "papka/" deb solishtiradi: "m*" mix/ ga mos, "mi?" esa yo‘q
+    return globRegex(globSource(name, '[^]*', '[^]')).test(isDir ? `${path}/` : path) ? 'path' : null;
+  }
+
+  // "a/b/c.js" -> ['a', 'a/b']
+  const parentDirs = path => path.split('/').slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join('/'));
+
+  // .gitignore matni -> qoidalar. Oxirgi mos kelgan qoida g‘olib
+  function parseIgnore(text) {
+    const rules = [];
+    for (const raw of text.split('\n')) {
+      const line = raw.replace(/\r$/, '').replace(/(\\ )? *$/, '$1');
+      if (!line || line.startsWith('#')) continue;
+      const negate = line.startsWith('!');
+      const body = negate ? line.slice(1) : line;
+      const dirOnly = body.endsWith('/');
+      const pattern = dirOnly ? body.slice(0, -1) : body;
+      if (!pattern) continue;
+      const anchored = pattern.includes('/');
+      const parts = pattern.replace(/^\//, '').split('/');
+      const source = parts.map((part, i) => {
+        const last = i === parts.length - 1;
+        if (part === '**') return last ? '[^]+' : '(?:[^]+/)?';
+        return globSource(part, '[^/]*', '[^/]') + (last ? '' : '/');
+      }).join('');
+      rules.push({ negate, dirOnly, anchored, regex: globRegex(source) });
+    }
+    return rules;
+  }
+
   class GitSimulator {
     constructor() {
       this.reset();
@@ -195,6 +251,7 @@
       this.files = { 'README.md': '# Loyiha\nGitMaster UZ simulyatori' };
       this.committedFiles = { 'README.md': '# Loyiha\nGitMaster UZ simulyatori' };
       this.staged = new Set();
+      this.removed = new Set(); // staged ning qismi: indexdan olib tashlangan, HEAD da bor fayllar (diskda untracked bo‘lib qolishi mumkin)
       this.stashes = [];
       this.stashCount = 0;
       this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
@@ -250,17 +307,24 @@
       return this.branchColors[name];
     }
 
-    getModifiedFiles() {
+    getModifiedFiles(withIgnored = false) {
       const mods = [];
+      const ignoredBy = this.ignoreMatcher();
       const allKeys = new Set([...Object.keys(this.files), ...Object.keys(this.committedFiles)]);
       for (const f of allKeys) {
-        if (!(f in this.committedFiles)) {
+        if (!(f in this.committedFiles) || (this.removed.has(f) && f in this.files)) {
+          if (!withIgnored && !this.isTracked(f) && ignoredBy(f)) continue;
           mods.push({ file: f, status: 'untracked' });
         } else if (this.files[f] !== this.committedFiles[f]) {
           mods.push({ file: f, status: 'modified' });
         }
       }
       return mods;
+    }
+
+    // Stage qilinmagan o‘zgarishlar. "git rm --cached" dan keyin diskda qolgan fayl ham shu yerda (untracked)
+    unstagedChanges() {
+      return this.getModifiedFiles().filter(m => !this.staged.has(m.file) || (m.status === 'untracked' && this.removed.has(m.file)));
     }
 
     exec(rawInput) {
@@ -283,6 +347,8 @@
             { cls: 'term-muted', text: '  git add . | <fayl>         — stagingga qo‘shish' },
             { cls: 'term-muted', text: '  git diff [--staged]        — o‘zgarishlar farqini ko‘rish' },
             { cls: 'term-muted', text: '  git restore [--staged] <f> — o‘zgarish/stagingni bekor qilish' },
+            { cls: 'term-muted', text: '  git rm [--cached] [-r] [-f] [-n] <f> — faylni o‘chirish / faqat kuzatuvdan chiqarish' },
+            { cls: 'term-muted', text: '  git clean -n | -f [-d] [-x|-X] — untracked fayllarni ko‘rish / o‘chirish' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
             { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
             { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
@@ -373,7 +439,7 @@
           const stagedList = [...this.staged];
           lines.push(...this.upstreamStatus());
           const conflicts = this.op ? [...this.op.conflicts] : [];
-          const mods = this.getModifiedFiles().filter(m => !this.staged.has(m.file) && !conflicts.includes(m.file));
+          const mods = this.unstagedChanges().filter(m => !conflicts.includes(m.file));
 
           if (this.bisect) {
             lines.push({ cls: 'term-warn', text: `You are currently bisecting, started from ${this.bisect.orig.detached ? '' : 'branch '}'${this.bisect.orig.head}'.` });
@@ -391,13 +457,13 @@
 
           if (stagedList.length) {
             lines.push({ cls: 'term-ok', text: 'Changes to be committed:' });
-            stagedList.forEach(f => lines.push({ cls: 'term-ok', text: `    staged:   ${f}` }));
+            stagedList.forEach(f => lines.push({ cls: 'term-ok', text: `    ${this.isStagedDeletion(f) ? 'deleted: ' : 'staged:  '} ${f}` }));
           }
           const modified = mods.filter(m => m.status === 'modified');
           const untracked = mods.filter(m => m.status === 'untracked');
           if (modified.length) {
             lines.push({ cls: 'term-warn', text: 'Changes not staged for commit:' });
-            modified.forEach(m => lines.push({ cls: 'term-warn', text: `    modified: ${m.file}` }));
+            modified.forEach(m => lines.push({ cls: 'term-warn', text: `    ${Object.hasOwn(this.files, m.file) ? 'modified:' : 'deleted: '} ${m.file}` }));
           }
           if (untracked.length) {
             lines.push({ cls: 'term-err', text: 'Untracked files:' });
@@ -410,49 +476,69 @@
         }
 
         case 'add': {
-          const target = args[1];
+          const isForce = a => a === '-f' || a === '--force';
+          const force = args.some(isForce);
+          const target = args.slice(1).find(a => !isForce(a));
           if (!target) return { lines: [{ cls: 'term-err', text: 'Xato: fayl nomi yoki "." kiriting.' }] };
           if (target === '.' || target === '-A') {
-            const mods = this.getModifiedFiles();
+            const mods = this.getModifiedFiles(force);
             const resolved = this.op ? this.op.conflicts.size : 0;
             if (this.op) this.op.conflicts.clear();
             if (!mods.length && resolved) return { lines: [{ cls: 'term-ok', text: `${resolved} ta conflict hal qilindi deb belgilandi.` }] };
             if (!mods.length) return { lines: [{ cls: 'term-muted', text: 'Stage qilinadigan yangi o‘zgarish yo‘q.' }] };
-            mods.forEach(m => this.staged.add(m.file));
+            mods.forEach(m => this.stageFile(m.file));
             return { lines: [{ cls: 'term-ok', text: `${mods.length} ta fayl stagingga qo‘shildi.` }] };
           }
-          if (!(target in this.files) && !(target in this.committedFiles)) {
+          const tracked = this.isTracked(target);
+          if (!Object.hasOwn(this.files, target) && !tracked) {
             return { lines: [{ cls: 'term-err', text: `fatal: pathspec '${target}' did not match any files` }] };
+          }
+          const ignored = !tracked && !force && this.ignoreMatcher()(target);
+          if (ignored) {
+            return {
+              lines: [
+                { cls: 'term-err', text: 'The following paths are ignored by one of your .gitignore files:' },
+                { cls: 'term-err', text: ignored },
+                { cls: 'term-muted', text: 'hint: Use -f if you really want to add them.' },
+                { cls: 'term-muted', text: `Baribir qo‘shish: git add -f ${target}` }
+              ]
+            };
           }
           const wasConflict = this.op && this.op.conflicts.delete(target);
           if (wasConflict && this.files[target] === this.committedFiles[target]) {
             return { lines: [{ cls: 'term-ok', text: `Conflict hal qilindi: ${target}` }] };
           }
+          this.stageFile(target);
           if (this.files[target] === this.committedFiles[target]) {
-            this.staged.delete(target);
-            return { lines: [{ cls: 'term-muted', text: `O‘zgarish yo‘q: ${target}` }] };
+            return { lines: [{ cls: 'term-muted', text: tracked ? `O‘zgarish yo‘q: ${target}` : `Yana kuzatuvda, HEAD dan farqi yo‘q: ${target}` }] };
           }
-          this.staged.add(target);
           return { lines: [{ cls: 'term-ok', text: `Staged: ${target}` }] };
         }
 
         case 'diff': {
           const isStaged = args.includes('--staged') || args.includes('--cached');
+          const deletion = f => [
+            { cls: 'term-muted', text: 'deleted file mode 100644' },
+            { cls: 'term-err', text: `- ${String(this.committedFiles[f] || '').split('\n')[0]}` }
+          ];
           if (isStaged) {
             if (!this.staged.size) return { lines: [{ cls: 'term-muted', text: '(staged o‘zgarishlar yo‘q)' }] };
             const lines = [];
             this.staged.forEach(f => {
               lines.push({ cls: 'term-ok', text: `diff --git a/${f} b/${f}` });
-              lines.push({ cls: 'term-ok', text: `+ ${String(this.files[f] || '').split('\n')[0]}` });
+              if (this.isStagedDeletion(f)) lines.push(...deletion(f));
+              else lines.push({ cls: 'term-ok', text: `+ ${String(this.files[f] || '').split('\n')[0]}` });
             });
             return { lines };
           }
-          const mods = this.getModifiedFiles().filter(m => !this.staged.has(m.file));
+          const mods = this.unstagedChanges();
           if (!mods.length) return { lines: [{ cls: 'term-muted', text: '(unstaged o‘zgarishlar yo‘q)' }] };
           const lines = [];
           mods.forEach(m => {
-            lines.push({ cls: 'term-warn', text: `diff --git a/${m.file} b/${m.file} (${m.status})` });
-            lines.push({ cls: 'term-ok', text: `+ ${String(this.files[m.file] || '').split('\n')[0]}` });
+            const gone = !Object.hasOwn(this.files, m.file);
+            lines.push({ cls: 'term-warn', text: `diff --git a/${m.file} b/${m.file} (${gone ? 'deleted' : m.status})` });
+            if (gone) lines.push(...deletion(m.file));
+            else lines.push({ cls: 'term-ok', text: `+ ${String(this.files[m.file] || '').split('\n')[0]}` });
           });
           return { lines };
         }
@@ -465,11 +551,19 @@
             if (!this.staged.has(target)) {
               return { lines: [{ cls: 'term-muted', text: `'${target}' stagingda emas.` }] };
             }
-            this.staged.delete(target);
+            this.unstageFile(target);
             return { lines: [{ cls: 'term-ok', text: `Unstaged: ${target}` }] };
           }
           if (this.op && this.op.conflicts.has(target)) {
             return { lines: [{ cls: 'term-err', text: `error: path '${target}' is unmerged` }] };
+          }
+          if (this.removed.has(target)) {
+            return {
+              lines: [
+                { cls: 'term-err', text: `error: pathspec '${target}' did not match any file(s) known to git` },
+                { cls: 'term-muted', text: `Fayl indexdan olib tashlangan. Avval: git restore --staged ${target}` }
+              ]
+            };
           }
           if (target in this.committedFiles) {
             this.files[target] = this.committedFiles[target];
@@ -478,6 +572,12 @@
           }
           return { lines: [{ cls: 'term-err', text: `error: pathspec '${target}' did not match any committed file` }] };
         }
+
+        case 'rm':
+          return { lines: this.rmCommand(args.slice(1)) };
+
+        case 'clean':
+          return { lines: this.cleanCommand(args.slice(1)) };
 
         case 'commit': {
           const mIdx = args.indexOf('-m');
@@ -717,16 +817,34 @@
                 ]
               };
             }
-            s.staged.filter(f => this.files[f] !== this.committedFiles[f]).forEach(f => this.staged.add(f));
+            s.staged.forEach(f => {
+              if (!s.removed.includes(f)) {
+                if (this.files[f] !== this.committedFiles[f]) this.staged.add(f);
+              } else if (Object.hasOwn(this.committedFiles, f) && this.committedFiles[f] === s.base[f]) {
+                this.staged.add(f);
+                this.removed.add(f);
+              }
+            });
             if (action === 'pop') this.stashes.shift();
             return { lines: [{ cls: 'term-ok', text: `Stash qaytarildi: ${s.msg}` }] };
           }
           // push
           const msg = args[2] === '-m' && args[3] ? args[3] : 'WIP changes';
-          this.stashes.unshift({ branch: this.head, msg, base: { ...this.committedFiles }, files: { ...this.files }, staged: [...this.staged] });
+          // Ignore qilingan fayllar stashga tushmaydi va joyida qoladi
+          const ignoredBy = this.ignoreMatcher();
+          const isKept = ([f]) => !Object.hasOwn(this.committedFiles, f) && !this.isTracked(f) && ignoredBy(f);
+          const all = Object.entries(this.files);
+          this.stashes.unshift({
+            branch: this.head,
+            msg,
+            base: { ...this.committedFiles },
+            files: Object.fromEntries(all.filter(entry => !isKept(entry))),
+            staged: [...this.staged],
+            removed: [...this.removed]
+          });
           this.stashCount++;
-          this.files = { ...this.committedFiles };
-          this.staged.clear();
+          this.files = { ...this.committedFiles, ...Object.fromEntries(all.filter(isKept)) };
+          this.clearStaged();
           return { lines: [{ cls: 'term-ok', text: `Saved working directory and index state On ${this.head}: ${msg}` }] };
         }
 
@@ -737,7 +855,7 @@
           const target = this.resolveRev(rev);
           const paths = target ? names.slice(1) : names;
           if (paths.length && paths.every(f => this.staged.has(f)) && (!target || rev === 'HEAD') && mode === 'mixed') {
-            paths.forEach(f => this.staged.delete(f));
+            paths.forEach(f => this.unstageFile(f));
             return { lines: [{ cls: 'term-ok', text: `Unstaged: ${paths.join(', ')}` }] };
           }
           if (paths.length && target) {
@@ -753,12 +871,16 @@
           if (mode === 'hard') {
             // Untracked fayllarga tegilmaydi
             this.files = { ...this.untrackedFiles(), ...snap };
-            this.staged.clear();
+            this.clearStaged();
           } else if (mode === 'mixed') {
-            this.staged.clear();
+            this.clearStaged();
           } else {
-            const moved = this.changedFiles(this.committedFiles, snap);
-            this.staged = new Set([...this.staged, ...moved].filter(f => this.files[f] !== snap[f]));
+            // Index joyida qoladi: unda yo‘q, lekin snap da bor fayl "deleted" bo‘ladi
+            const inIndex = f => this.isTracked(f) && Object.hasOwn(this.files, f);
+            const names = [...new Set([...this.staged, ...this.changedFiles(this.committedFiles, snap)])];
+            const gone = names.filter(f => !inIndex(f) && Object.hasOwn(snap, f));
+            this.staged = new Set(names.filter(f => gone.includes(f) || (inIndex(f) && this.files[f] !== snap[f])));
+            this.removed = new Set(gone);
           }
           this.committedFiles = { ...snap };
           this.op = null;
@@ -838,7 +960,7 @@
             noCommit,
             addOrigin: args.includes('-x'),
             origHead: this.getHeadCommitId(),
-            origStaged: [...this.staged].map(f => [f, this.files[f]]),
+            origStaged: [...this.staged].map(f => [f, this.files[f], this.removed.has(f)]),
             written: new Map(), // pick o‘zi yozgan fayllar va ularning mazmuni
             conflicted: new Set(),
             message: null,
@@ -1240,16 +1362,170 @@
       return Object.hasOwn(this.tracking, name) ? this.tracking[name] : null;
     }
 
+    // ---------- git rm, git clean va .gitignore ----------
+
+    // Faqat ildizdagi .gitignore o‘qiladi. Natija: fayl -> uni yashirgan yo‘l (faylning o‘zi yoki papkasi) yoki null
+    ignoreMatcher() {
+      const rules = parseIgnore(String(fileIn(this.files, '.gitignore') ?? ''));
+      if (!rules.length) return () => null;
+      const isIgnored = (path, isDir) => {
+        const name = path.slice(path.lastIndexOf('/') + 1);
+        const rule = rules.findLast(r => (isDir || !r.dirOnly) && r.regex.test(r.anchored ? path : name));
+        return Boolean(rule) && !rule.negate;
+      };
+      // Papkaning o‘zi ignore qilingan bo‘lsa, ichidagi faylni "!" bilan qaytarib bo‘lmaydi
+      return file => parentDirs(file).find(dir => isIgnored(dir, true)) ?? (isIgnored(file, false) ? file : null);
+    }
+
+    // "--" dan keyingi hamma narsa yo‘l hisoblanadi
+    parsePathArgs(command, args, known) {
+      const cut = args.indexOf('--');
+      const res = this.parseRemoteArgs(command, cut === -1 ? args : args.slice(0, cut), known);
+      return res.error || cut === -1 ? res : { ...res, names: [...res.names, ...args.slice(cut + 1)] };
+    }
+
+    // Indexdagi barcha fayllar
+    trackedFiles() {
+      const conflicts = this.op ? this.op.conflicts : [];
+      return [...new Set([...Object.keys(this.committedFiles), ...this.staged, ...conflicts])].filter(f => this.isTracked(f)).sort();
+    }
+
+    rmCommand(args) {
+      const { error, opts, names } = this.parsePathArgs('rm', args, {
+        '-f': 'force', '--force': 'force', '-r': 'recursive', '--cached': 'cached', '-n': 'dry', '--dry-run': 'dry',
+        '-q': 'quiet', '--quiet': 'quiet', '--ignore-unmatch': 'ignore-unmatch'
+      });
+      if (error) return error;
+      if (!names.length) return [{ cls: 'term-err', text: 'fatal: No pathspec was given. Which files should I remove?' }];
+      const has = o => opts.includes(o);
+
+      const tracked = this.trackedFiles();
+      const chosen = new Set();
+      for (const spec of names) {
+        const matches = tracked.map(f => [f, matchPath(spec, f)]).filter(([, kind]) => kind);
+        if (!matches.length && !has('ignore-unmatch')) {
+          return [{ cls: 'term-err', text: `fatal: pathspec '${spec}' did not match any files` }];
+        }
+        if (!has('recursive') && matches.some(([, kind]) => kind === 'inside')) {
+          return [{ cls: 'term-err', text: `fatal: not removing '${spec}' recursively without -r` }];
+        }
+        matches.forEach(([f]) => chosen.add(f));
+      }
+      const files = [...chosen].sort();
+
+      // Boshqa joyda saqlanmagan mazmun -f siz o‘chirilmaydi. Bitta fayl rad etilsa, hech biriga tegilmaydi
+      if (!has('force') && !has('cached')) {
+        const unsaved = files.filter(f => Object.hasOwn(this.files, f) && this.files[f] !== this.committedFiles[f]
+          && !(this.op && this.op.conflicts.has(f)));
+        const refused = [
+          [unsaved.filter(f => this.staged.has(f)), 'changes staged in the index'],
+          [unsaved.filter(f => !this.staged.has(f)), 'local modifications']
+        ].filter(([list]) => list.length);
+        if (refused.length) {
+          return refused.flatMap(([list, reason]) => [
+            `error: the following ${list.length > 1 ? 'files have' : 'file has'} ${reason}:`,
+            ...list.map(f => `    ${f}`),
+            '(use --cached to keep the file, or -f to force removal)'
+          ]).map(text => ({ cls: 'term-err', text }));
+        }
+      }
+
+      if (!has('dry')) {
+        for (const f of files) {
+          if (this.op) this.op.conflicts.delete(f);
+          if (!has('cached')) delete this.files[f];
+          this.unstageFile(f);
+          if (Object.hasOwn(this.committedFiles, f)) {
+            this.staged.add(f);
+            this.removed.add(f);
+          }
+        }
+      }
+      return has('quiet') ? [] : files.map(f => ({ cls: 'term-warn', text: `rm '${f}'` }));
+    }
+
+    cleanCommand(args) {
+      const { error, opts, names } = this.parsePathArgs('clean', args, {
+        '-n': 'dry', '--dry-run': 'dry', '-f': 'force', '--force': 'force', '-d': 'dirs', '-x': 'all', '-X': 'only-ignored',
+        '-q': 'quiet', '--quiet': 'quiet'
+      });
+      if (error) return error;
+      const has = o => opts.includes(o);
+      if (!has('dry') && !has('force')) {
+        return [
+          { cls: 'term-err', text: 'fatal: clean.requireForce is true and -f not given: refusing to clean' },
+          { cls: 'term-muted', text: 'O‘chirilgan untracked faylni Git qaytara olmaydi. Avval ko‘ring: git clean -n, keyin o‘chiring: git clean -f' }
+        ];
+      }
+      if (has('all') && has('only-ignored')) return [{ cls: 'term-err', text: "fatal: options '-x' and '-X' cannot be used together" }];
+
+      const ignoredBy = this.ignoreMatcher();
+      const removable = new Set(Object.keys(this.files)
+        .filter(f => !this.isTracked(f) && (has('all') || Boolean(ignoredBy(f)) === has('only-ignored'))));
+      const tracked = this.trackedFiles();
+      const everything = [...new Set([...Object.keys(this.files), ...tracked])];
+      const inside = (list, dir) => list.filter(f => f.startsWith(`${dir}/`));
+      const wanted = (path, isDir) => !names.length || names.some(spec => matchPath(spec, path, isDir));
+
+      // Hamma fayli o‘chadigan papka bitta "papka/" bo‘lib ko‘rinadi. Yo‘l yozilmasa, papkalar uchun -d kerak
+      const items = new Map();
+      let skipped = false;
+      for (const f of removable) {
+        const dirs = parentDirs(f);
+        const whole = dirs.find(dir => wanted(dir, true) && inside(everything, dir).every(other => removable.has(other)));
+        const inUntrackedDir = dirs.length > 0 && !inside(tracked, dirs[dirs.length - 1]).length;
+        if (whole === undefined && !wanted(f, false)) continue;
+        if (!has('dirs') && !names.length && (whole !== undefined || (inUntrackedDir && !has('only-ignored')))) skipped = true;
+        else if (whole !== undefined) items.set(`${whole}/`, inside(everything, whole));
+        else items.set(f, [f]);
+      }
+      if (!has('dry')) [...items.values()].flat().forEach(f => delete this.files[f]);
+      if (has('quiet')) return [];
+      if (!items.size) {
+        return [{ cls: 'term-muted', text: `Tozalanadigan untracked fayl yo‘q${skipped ? ' (untracked papkalar uchun -d qo‘shing)' : ''}.` }];
+      }
+      return [...items.keys()].sort().map(item => ({ cls: 'term-warn', text: `${has('dry') ? 'Would remove' : 'Removing'} ${item}` }));
+    }
+
     // ---------- Snapshotlar va ishchi papka ----------
 
     // HEAD + stage qilingan o‘zgarishlar: "git commit" yozadigan holat
     stagedSnapshot() {
       const snapshot = { ...this.committedFiles };
       this.staged.forEach(f => {
-        if (f in this.files) snapshot[f] = this.files[f];
-        else delete snapshot[f];
+        if (this.isStagedDeletion(f)) delete snapshot[f];
+        else snapshot[f] = this.files[f];
       });
       return snapshot;
+    }
+
+    // Fayl indexda bormi (conflictdagi fayl ham kuzatuvda)
+    isTracked(f) {
+      if (this.op && this.op.conflicts.has(f)) return true;
+      return !this.removed.has(f) && (this.staged.has(f) || Object.hasOwn(this.committedFiles, f));
+    }
+
+    isStagedDeletion(f) {
+      return this.removed.has(f) || !Object.hasOwn(this.files, f);
+    }
+
+    // Indexga ishchi papkadagi holatni yozadi ("git add" kabi)
+    stageFile(f) {
+      if (this.files[f] === this.committedFiles[f]) return this.unstageFile(f);
+      this.staged.add(f);
+      if (Object.hasOwn(this.files, f)) this.removed.delete(f);
+      else this.removed.add(f);
+    }
+
+    // Index yozuvi HEAD dagidek bo‘ladi
+    unstageFile(f) {
+      this.staged.delete(f);
+      this.removed.delete(f);
+    }
+
+    clearStaged() {
+      this.staged.clear();
+      this.removed.clear();
     }
 
     changedFiles(a, b) {
@@ -1290,6 +1566,7 @@
     findOverwritten(snap) {
       return this.changedFiles(this.committedFiles, snap).filter(f => {
         const staged = this.staged.has(f);
+        if (this.removed.has(f)) return f in this.files || f in snap;
         if (this.files[f] === this.committedFiles[f]) return false;
         if (!(f in this.files) && !staged) return false;
         const untracked = !(f in this.committedFiles);
@@ -1298,8 +1575,7 @@
     }
 
     untrackedFiles() {
-      const tracked = new Set([...Object.keys(this.committedFiles), ...this.staged, ...(this.op ? this.op.conflicts : [])]);
-      return Object.fromEntries(Object.entries(this.files).filter(([f]) => !tracked.has(f)));
+      return Object.fromEntries(Object.entries(this.files).filter(([f]) => !this.isTracked(f)));
     }
 
     // Faqat HEAD va snap orasida farq qilgan fayllarni yangilaydi, qolgan o‘zgarishlar saqlanadi
@@ -1307,13 +1583,13 @@
       const changed = this.changedFiles(this.committedFiles, snap);
       changed.forEach(f => {
         if (f in snap) this.files[f] = snap[f];
-        else delete this.files[f];
+        else if (!this.removed.has(f)) delete this.files[f]; // indexda yo‘q fayl — untracked, unga tegilmaydi
       });
       return changed;
     }
 
     moveTree(snap) {
-      this.writeFiles(snap).forEach(f => this.staged.delete(f));
+      this.writeFiles(snap).forEach(f => this.unstageFile(f));
       this.committedFiles = { ...snap };
     }
 
@@ -1354,7 +1630,7 @@
       this.files = { ...files };
       const id = this.addCommit(message, parents, snapshot);
       this.files = files;
-      this.staged.clear();
+      this.clearStaged();
       if (type === 'merge' || type === 'revert') this.op = null;
       if (type === 'rebase' || type === 'cherry-pick') this.op.message = null;
       if (type === 'rebase') this.op.remote = false;
@@ -1728,6 +2004,7 @@
         files: { ...snapshot },
         committedFiles: { ...snapshot },
         staged: new Set(),
+        removed: new Set(),
         stashes: [],
         op: null,
         bisect: null,
@@ -2379,8 +2656,15 @@
 
     pauseOnConflict(res) {
       const names = res.conflicts.map(c => c.file);
+      // cherry-pick -n: oldin "git rm" qilingan faylni pick qaytarsa, u yana indexga tushadi
+      [...this.removed].filter(f => f in res.snapshot).forEach(f => {
+        this.files[f] = res.snapshot[f];
+        this.unstageFile(f);
+      });
       this.writeFiles(res.snapshot).forEach(f => {
-        if (!names.includes(f)) this.staged.add(f);
+        if (names.includes(f)) return;
+        this.staged.add(f);
+        if (!(f in res.snapshot)) this.removed.add(f);
       });
       this.op.conflicts = new Set(names);
       return [
@@ -2663,6 +2947,7 @@
       const op = this.op;
       const filesBefore = { ...this.files };
       const stagedBefore = new Set(this.staged);
+      const removedBefore = new Set(this.removed);
       if (type === 'rebase') {
         const { snapshot } = this.getCommit(op.origHead);
         const untracked = this.untrackedFiles();
@@ -2681,10 +2966,21 @@
           const lost = this.findOverwritten(orig.snapshot).filter(f => !touched.has(f));
           if (lost.length) return this.overwriteError('cherry-pick --abort', lost);
         }
+        // Pauza paytida "git rm --cached" qilingan fayl endi untracked: uning mazmuni boshqa joyda saqlanmagan
+        const own = new Set((op.origStaged || []).map(([f]) => f));
+        const untracked = [...this.removed].find(f => f in this.files && this.files[f] !== this.committedFiles[f] && !own.has(f));
+        if (untracked !== undefined) {
+          return [
+            { cls: 'term-err', text: `error: Untracked working tree file '${untracked}' would be overwritten by merge.` },
+            { cls: 'term-err', text: "fatal: Could not reset index file to revision 'HEAD'." },
+            { cls: 'term-muted', text: `Fayldan voz kechish: git add ${untracked} → git ${type} --abort` }
+          ];
+        }
         for (const f of touched) {
           if (f in this.committedFiles) this.files[f] = this.committedFiles[f];
           else delete this.files[f];
         }
+        this.clearStaged();
         // Ketma-ketlikda allaqachon ko‘chirilgan commitlar ham bekor qilinadi
         if (orig && orig.id !== this.getHeadCommitId()) {
           this.moveTree(orig.snapshot);
@@ -2692,16 +2988,17 @@
           this.reflog.unshift({ head: orig.id, action: `reset: moving to ${orig.id}` });
         }
       }
-      this.staged.clear();
+      this.clearStaged();
       this.op = null;
       // Amaldan oldin stage qilingan fayllar qaytariladi; pauza paytida foydalanuvchi tahrirlagani saqlanadi
-      (op.origStaged || []).forEach(([f, content]) => {
+      (op.origStaged || []).forEach(([f, content, wasRemoved]) => {
         const expected = op.written.has(f) ? op.written.get(f) : content;
         const edited = !op.conflicted.has(f) && filesBefore[f] !== expected;
         const result = edited ? filesBefore[f] : content;
         if (result === undefined) delete this.files[f];
         else this.files[f] = result;
         if (!edited || stagedBefore.has(f)) this.staged.add(f);
+        if (edited ? removedBefore.has(f) : wasRemoved) this.removed.add(f);
       });
       return [{ cls: 'term-warn', text: `${type} bekor qilindi, holat avvalgidek.` }];
     }
@@ -2774,8 +3071,7 @@
           changed.forEach(f => {
             if (f in res.snapshot) this.files[f] = res.snapshot[f];
             else delete this.files[f];
-            if (this.files[f] === this.committedFiles[f]) this.staged.delete(f);
-            else this.staged.add(f);
+            this.stageFile(f);
           });
           lines.push({ cls: 'term-ok', text: `Staged (${c.id}): ${changed.join(', ')}` });
         } else {
