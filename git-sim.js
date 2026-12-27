@@ -23,6 +23,14 @@
     return h;
   }
 
+  // Har bir papkada (repozitoriyda) alohida saqlanadigan holat. Serverlar va buyruqlar tarixi esa umumiy
+  const REPO_FIELDS = [
+    'head', 'detached', 'branches', 'branchColors', 'tags', 'files', 'committedFiles', 'staged', 'stashes',
+    'op', 'bisect', 'reflog', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream'
+  ];
+
+  const now = () => new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' });
+
   class GitSimulator {
     constructor() {
       this.reset();
@@ -32,6 +40,8 @@
       this.counter = 1;
       const rootId = genHash(this.counter++);
       this.initialized = true;
+      this.folder = 'loyiha';
+      this.repos = new Map([[this.folder, null]]); // papka -> holat; joriy papkaning holati shu obyektning o‘zida
       this.head = 'main'; // branch name or commit id if detached
       this.detached = false;
       this.branches = { main: rootId };
@@ -55,15 +65,27 @@
           branch: 'main',
           lane: 0,
           snapshot: { ...this.committedFiles },
-          time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' })
+          time: now()
         }
       ];
-      // Bitta tayyor remote: origin. Serverdagi yangi commitlar fetch qilinmaguncha this.commits ga tushmaydi
-      this.remote = { url: 'github.com:loyiha/app', branches: { main: rootId }, tags: {}, commits: [] };
+      // Serverlar barcha papkalar uchun umumiy. Undagi yangi commitlar fetch qilinmaguncha this.commits ga tushmaydi
+      this.remotes = { origin: 'github.com:loyiha/app' };
+      this.servers = new Map([
+        [this.serverKey(this.remotes.origin), { head: 'main', branches: { main: rootId }, tags: {}, commits: [...this.commits] }]
+      ]);
       this.tracking = { 'origin/main': rootId };
       this.trackingLog = { 'origin/main': [rootId] }; // tracking ref turgan joylar (pull --rebase uchun)
-      this.upstream = { main: 'main' }; // lokal branch -> origin dagi branch
+      this.upstream = { main: { remote: 'origin', branch: 'main' } };
       this.history = [];
+    }
+
+    // origin serveri; commits — faqat lokalda hali yo‘qlari
+    get remote() {
+      const server = this.serverOf('origin');
+      if (!server) return null;
+      const { branches, tags } = server;
+      const known = new Set(this.commits.map(c => c.id));
+      return { url: this.remotes.origin, branches, tags, commits: server.commits.filter(c => !known.has(c.id)) };
     }
 
     getHeadCommitId() {
@@ -110,13 +132,14 @@
             { cls: 'term-muted', text: '  touch <fayl>               — yangi fayl yaratish' },
             { cls: 'term-muted', text: '  echo "matn" > <fayl>       — faylga yozish/o‘zgartirish' },
             { cls: 'term-muted', text: '  ls                         — papkadagi fayllar' },
+            { cls: 'term-muted', text: '  cd <papka>                 — boshqa repozitoriyga o‘tish (git clone dan keyin)' },
             { cls: 'term-muted', text: '  git status                 — holatni ko‘rish' },
             { cls: 'term-muted', text: '  git add . | <fayl>         — stagingga qo‘shish' },
             { cls: 'term-muted', text: '  git diff [--staged]        — o‘zgarishlar farqini ko‘rish' },
             { cls: 'term-muted', text: '  git restore [--staged] <f> — o‘zgarish/stagingni bekor qilish' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
             { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
-            { cls: 'term-muted', text: '  git branch -r | -a         — origin dagi / barcha branchlar' },
+            { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
             { cls: 'term-muted', text: '  git switch [-c] <branch> [hash]   — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git checkout [-b] <branch> [hash] — branchga o‘tish / yangi ochish' },
             { cls: 'term-muted', text: '  git merge [--no-ff] <br>   — branchni merge qilish' },
@@ -129,9 +152,12 @@
             { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
             { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
             { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
-            { cls: 'term-muted', text: '  git fetch [origin] [branch] [--prune] — origin dagi yangiliklarni olish' },
+            { cls: 'term-muted', text: '  git clone [-b branch] [-o remote] <url> [papka] — serverdan yangi nusxa olish' },
+            { cls: 'term-muted', text: '  git remote [-v] | add <nom> <url> | remove <nom> | rename <eski> <yangi>' },
+            { cls: 'term-muted', text: '  git remote show|prune|get-url <nom> | set-url <nom> <url>' },
+            { cls: 'term-muted', text: '  git fetch [remote] [branch] [--prune] [--all] — serverdagi yangiliklarni olish' },
             { cls: 'term-muted', text: '  git pull [--rebase|--no-rebase|--ff-only] — fetch + joriy branchga qo‘shish' },
-            { cls: 'term-muted', text: '  git push [-u] [origin] [branch] — commitlarni origin ga yuborish' },
+            { cls: 'term-muted', text: '  git push [-u] [remote] [branch] — commitlarni serverga yuborish' },
             { cls: 'term-muted', text: '  git push --force-with-lease | --delete <branch> | --tags' },
             { cls: 'term-muted', text: '  git log [--oneline] [A..B] — tarixni ko‘rish' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
@@ -168,6 +194,10 @@
         return { lines: [{ cls: 'term-ok', text: `"${content}" → ${file} ga yozildi` }] };
       }
 
+      if (/^cd(\s|$)/.test(input)) {
+        return { lines: this.changeFolder(this.tokenize(input).slice(1)) };
+      }
+
       if (/^teammate(\s|$)/.test(input)) {
         return { lines: this.teammateCommit(this.tokenize(input).slice(1)) };
       }
@@ -188,7 +218,7 @@
 
       switch (sub) {
         case 'init':
-          return { lines: [{ cls: 'term-ok', text: 'Reinitialized existing Git repository in /loyiha/.git/' }] };
+          return { lines: [{ cls: 'term-ok', text: `Reinitialized existing Git repository in /${this.folder}/.git/` }] };
 
         case 'status': {
           const lines = [{ cls: '', text: `On branch ${this.detached ? `(HEAD detached at ${this.head.slice(0, 7)})` : this.head}` }];
@@ -329,7 +359,7 @@
           }
           if (args[1] === '-d' || args[1] === '-D') {
             const target = args[2];
-            if (!target || !this.branches[target]) {
+            if (!target || !Object.hasOwn(this.branches, target)) {
               return { lines: [{ cls: 'term-err', text: `error: branch '${target}' not found.` }] };
             }
             if (target === this.head && !this.detached) {
@@ -345,7 +375,7 @@
             return { lines: [{ cls: 'term-warn', text: `Deleted branch ${target}.` }] };
           }
           const name = args[1];
-          if (this.branches[name]) {
+          if (Object.hasOwn(this.branches, name)) {
             return { lines: [{ cls: 'term-err', text: `fatal: A branch named '${name}' already exists.` }] };
           }
           if (name.startsWith('-')) {
@@ -365,7 +395,7 @@
           if (!target) return { lines: [{ cls: 'term-err', text: 'Branch nomini kiriting.' }] };
 
           if (isCreate) {
-            if (this.branches[target]) {
+            if (Object.hasOwn(this.branches, target)) {
               return { lines: [{ cls: 'term-err', text: `fatal: A branch named '${target}' already exists.` }] };
             }
             if (!this.isRefName(target)) return { lines: [{ cls: 'term-err', text: `fatal: '${target}' is not a valid branch name` }] };
@@ -408,15 +438,25 @@
             return { lines: [{ cls: 'term-ok', text: `Switched to branch '${target}'` }] };
           }
 
-          // Lokalda yo‘q, lekin origin da bor branch: lokal nusxasi yaratiladi va unga bog‘lanadi
-          const ref = `origin/${target}`;
-          if (Object.hasOwn(this.tracking, ref)) {
+          // Lokalda yo‘q, lekin bitta remote da bor branch: lokal nusxasi yaratiladi va unga bog‘lanadi
+          const owners = this.remoteNames().filter(r => Object.hasOwn(this.tracking, `${r}/${target}`));
+          if (owners.length > 1) {
+            return {
+              lines: [
+                { cls: 'term-err', text: `fatal: '${target}' matched multiple (${owners.length}) remote tracking branches` },
+                { cls: 'term-muted', text: `Bu branch bir nechta remote da bor: ${owners.join(', ')}. Birini tanlang:` },
+                { cls: 'term-muted', text: `  git ${sub} ${sub === 'switch' ? '-c' : '-b'} ${target} ${owners[0]}/${target}` }
+              ]
+            };
+          }
+          if (owners.length) {
+            const ref = `${owners[0]}/${target}`;
             const { id, snapshot } = this.getCommit(this.tracking[ref]);
             const dirty = this.findOverwritten(snapshot);
             if (dirty.length) return { lines: this.overwriteError('checkout', dirty) };
             this.moveTree(snapshot);
             this.branches[target] = id;
-            this.upstream[target] = target;
+            this.upstream[target] = { remote: owners[0], branch: target };
             this.getBranchColor(target);
             this.head = target;
             this.detached = false;
@@ -433,7 +473,7 @@
             return {
               lines: [
                 { cls: 'term-err', text: `fatal: a branch is expected, got remote branch '${target}'` },
-                { cls: 'term-muted', text: `Lokal branch ochish: git switch ${target.slice('origin/'.length)}` }
+                { cls: 'term-muted', text: `Lokal branch ochish: git switch ${this.splitRef(target).branch}` }
               ]
             };
           }
@@ -460,6 +500,9 @@
         case 'merge': {
           if (args.includes('--abort')) return { lines: this.abortOp('merge') };
           if (args.includes('--continue')) return { lines: this.continueOp('merge') };
+          if (args.includes('--allow-unrelated-histories')) {
+            return { lines: [{ cls: 'term-err', text: 'error: simulyatorda "git merge --allow-unrelated-histories" opsiyasi qo‘llab-quvvatlanmaydi.' }] };
+          }
           const source = args.find((a, i) => i > 0 && !a.startsWith('-'));
           const srcId = source && this.branchTip(source);
           if (!srcId) {
@@ -485,6 +528,12 @@
           }
           return { lines: this.startRebase(ontoId, { target }) };
         }
+
+        case 'clone':
+          return { lines: this.cloneCommand(args.slice(1)) };
+
+        case 'remote':
+          return { lines: this.remoteCommand(args.slice(1)) };
 
         case 'fetch':
           return { lines: this.fetchCommand(args.slice(1)) };
@@ -718,7 +767,7 @@
       return pid ? this.getCommit(pid) : null;
     }
 
-    // HEAD, HEAD~2, HEAD^, HEAD@{1}, branch, tag, origin/branch yoki hash -> commit (topilmasa null)
+    // HEAD, HEAD~2, HEAD^, HEAD@{1}, branch, tag, remote/branch yoki hash -> commit (topilmasa null)
     resolveRev(rev) {
       const [, name, suffix] = rev.match(/^(.+?)((?:[~^]\d*)*)$/) || [];
       if (!name) return null;
@@ -756,13 +805,13 @@
       return this.commits.filter(c => wanted.has(c.id) && !skip.has(c.id));
     }
 
-    // Branch ochadi. origin/x dan ochilsa, git kabi unga bog‘laydi va shu haqdagi qatorni qaytaradi
+    // Branch ochadi. origin/x kabi refdan ochilsa, git kabi unga bog‘laydi va shu haqdagi qatorni qaytaradi
     createBranch(name, start, rev) {
       const isLocal = Object.hasOwn(this.branches, rev) || Object.hasOwn(this.tags, rev);
       this.branches[name] = start.id;
       this.getBranchColor(name);
       if (!rev || isLocal || !Object.hasOwn(this.tracking, rev)) return [];
-      this.upstream[name] = rev.slice('origin/'.length);
+      this.upstream[name] = this.splitRef(rev);
       return [{ cls: 'term-muted', text: `branch '${name}' set up to track '${rev}'.` }];
     }
 
@@ -808,7 +857,7 @@
       return [{ cls: 'term-ok', text: `Tag yaratildi: ${name} → ${target.id}` }];
     }
 
-    // Lokal branch yoki origin/branch turgan commit
+    // Lokal branch yoki remote/branch turgan commit
     branchTip(name) {
       if (Object.hasOwn(this.branches, name)) return this.branches[name];
       return Object.hasOwn(this.tracking, name) ? this.tracking[name] : null;
@@ -909,7 +958,7 @@
         branch,
         lane: rebasing ? rebasing.lane : this.computeLane(branch),
         snapshot: { ...snapshot },
-        time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' }),
+        time: now(),
         ...(remote && { remote })
       });
       this.moveTree(snapshot);
@@ -962,9 +1011,16 @@
         ];
       }
 
+      const baseId = this.mergeBase(curId, srcId);
+      if (!baseId) {
+        return [
+          { cls: 'term-err', text: 'fatal: refusing to merge unrelated histories' },
+          { cls: 'term-muted', text: `Joriy branch va ${source} ning umumiy commiti yo‘q: bular boshqa-boshqa loyihalar.` }
+        ];
+      }
       if (ffOnly) return [{ cls: 'term-err', text: 'fatal: Not possible to fast-forward, aborting.' }];
 
-      const base = this.getCommit(this.mergeBase(curId, srcId));
+      const base = this.getCommit(baseId);
       const res = this.mergeSnapshots(base.snapshot, cur.snapshot, src.snapshot, source);
       const dirty = this.staged.size ? [...this.staged] : this.findOverwritten(res.snapshot);
       if (dirty.length) return this.overwriteError('merge', dirty);
@@ -1020,7 +1076,352 @@
       return this.replayRebase();
     }
 
-    // ---------- origin: teammate, fetch, pull, push ----------
+    // ---------- Serverlar, remotelar va papkalar ----------
+
+    // https://github.com/a/b.git, git@github.com:a/b, ssh://... -> bitta kalit: github.com/a/b. URL bo‘lmasa (lokal yo‘l ham) null
+    serverKey(url) {
+      if (/^(\.{0,2}|~|[a-z]:)[/\\]/i.test(url)) return null;
+      const hasScheme = /^[a-z][a-z+]*:\/\//i.test(url);
+      let rest = url.replace(/^[a-z][a-z+]*:\/\//i, '').replace(/^[^@/]*@/, '');
+      if (hasScheme) rest = rest.replace(/^([^/:]*):\d+(?=\/)/, '$1');
+      rest = rest.replace(/\/+$/, '').replace(/\.git$/, '').replace(/:\/*/, '/');
+      return rest.includes('/') ? rest.replace(/^[^/]+/, host => host.toLowerCase()) : null;
+    }
+
+    // Shu URL dagi server. Birinchi marta uchragan URL — GitHub da endi ochilgan bo‘sh repozitoriy
+    serverAt(url) {
+      const key = this.serverKey(url);
+      if (key === null) return null;
+      if (!this.servers.has(key)) this.servers.set(key, { head: null, branches: {}, tags: {}, commits: [] });
+      return this.servers.get(key);
+    }
+
+    serverOf(remoteName) {
+      return Object.hasOwn(this.remotes, remoteName) ? this.serverAt(this.remotes[remoteName]) : null;
+    }
+
+    remoteNames() {
+      return Object.keys(this.remotes).sort();
+    }
+
+    // Git "To ..." va "From ..." qatorlarida login va parolni ko‘rsatmaydi
+    shownUrl(url) {
+      return url.replace(/^([a-z][a-z+]*:\/\/)?[^@/]*@/i, '$1');
+    }
+
+    fetchUrl(url) {
+      return this.shownUrl(url).replace(/\/+$/, '').replace(/\.git$/, '');
+    }
+
+    // "origin/feat/x" -> { remote: 'origin', branch: 'feat/x' }
+    splitRef(ref) {
+      const remote = Object.keys(this.remotes).find(r => ref.startsWith(`${r}/`));
+      return { remote, branch: ref.slice(remote.length + 1) };
+    }
+
+    trackedBranch() {
+      return !this.detached && Object.hasOwn(this.upstream, this.head) ? this.upstream[this.head] : null;
+    }
+
+    // Nomi yozilmagan remote: joriy branch bog‘langani, bo‘lmasa yagona remote yoki origin
+    defaultRemote() {
+      const tracked = this.trackedBranch();
+      if (tracked) return tracked.remote;
+      const names = this.remoteNames();
+      if (names.length === 1) return names[0];
+      return names.includes('origin') ? 'origin' : null;
+    }
+
+    // tips dan yetib boriladigan va known da yo‘q commitlar. source tartibi saqlanadi: parent har doim oldin turadi
+    missingCommits(source, known, tips) {
+      const have = new Set(known.map(c => c.id));
+      const byId = new Map(source.map(c => [c.id, c]));
+      const wanted = new Set();
+      const queue = [...tips];
+      while (queue.length) {
+        const id = queue.pop();
+        if (have.has(id) || wanted.has(id)) continue;
+        wanted.add(id);
+        queue.push(...byId.get(id).parents);
+      }
+      return source.filter(c => wanted.has(c.id));
+    }
+
+    // Boshqa joyda yozilgan commitlar: missiyalar ularni foydalanuvchi ishi deb hisoblamaydi
+    receiveCommits(server, known, tips) {
+      return this.missingCommits(server.commits, known, tips).map(c => ({ ...c, remote: true }));
+    }
+
+    remoteCommand(args) {
+      const [action, ...rest] = args;
+      const names = this.remoteNames();
+      if (!action || (action === 'show' && !rest.length)) {
+        return names.length ? names.map(text => ({ cls: '', text })) : [{ cls: 'term-muted', text: '(remote yo‘q)' }];
+      }
+      if ((action === '-v' || action === '--verbose') && !rest.length) {
+        if (!names.length) return [{ cls: 'term-muted', text: '(remote yo‘q)' }];
+        return names.flatMap(n => ['fetch', 'push'].map(way => ({ cls: '', text: `${n}\t${this.remotes[n]} (${way})` })));
+      }
+      const usages = {
+        add: '<nom> <url>', remove: '<nom>', rm: '<nom>', rename: '<eski> <yangi>',
+        'set-url': '<nom> <url>', 'get-url': '<nom>', show: '<nom>', prune: '<nom>'
+      };
+      if (!Object.hasOwn(usages, action)) {
+        return [
+          { cls: 'term-err', text: action.startsWith('-')
+            ? `error: simulyatorda "git remote ${args.join(' ')}" opsiyasi qo‘llab-quvvatlanmaydi.`
+            : `error: unknown subcommand: \`${action}'` },
+          { cls: 'term-muted', text: 'Mavjud: git remote [-v] | add | remove | rename | set-url | get-url | show | prune' }
+        ];
+      }
+      const option = rest.find(a => a.startsWith('-'));
+      if (option) return [{ cls: 'term-err', text: `error: simulyatorda "git remote ${action} ${option}" opsiyasi qo‘llab-quvvatlanmaydi.` }];
+      if (rest.length !== usages[action].split(' ').length) {
+        return [{ cls: 'term-err', text: `usage: git remote ${action} ${usages[action]}` }];
+      }
+
+      const [name, value] = rest;
+      const exists = Object.hasOwn(this.remotes, name);
+      if (action === 'add') {
+        const refused = this.checkRemoteName(name);
+        if (refused) return refused;
+        this.remotes[name] = value;
+        this.serverAt(value);
+        return [
+          { cls: 'term-ok', text: `Remote qo‘shildi: ${name} → ${value}` },
+          { cls: 'term-muted', text: `Yuborish: git push -u ${name} ${this.detached ? '<branch>' : this.head}, olish: git fetch ${name}` }
+        ];
+      }
+      if (!exists) {
+        if (action === 'show' || action === 'prune') return this.unknownRemoteError(name);
+        return [{ cls: 'term-err', text: `error: No such remote${action.endsWith('-url') ? '' : ':'} '${name}'` }, this.remoteListHint()];
+      }
+      if (action === 'get-url') return [{ cls: '', text: this.remotes[name] }];
+      if (action === 'set-url') {
+        this.remotes[name] = value;
+        this.serverAt(value);
+        return [{ cls: 'term-ok', text: `Remote manzili o‘zgardi: ${name} → ${value}` }];
+      }
+      if (action === 'rename') return this.renameRemote(name, value);
+      if (action === 'remove' || action === 'rm') {
+        this.remoteRefs(name).forEach(ref => this.dropTracking(ref));
+        for (const b of Object.keys(this.upstream)) if (this.upstream[b].remote === name) delete this.upstream[b];
+        delete this.remotes[name];
+        return [{ cls: 'term-warn', text: `Remote o‘chirildi: ${name} (serverning o‘ziga tegilmadi)` }];
+      }
+      const server = this.serverOf(name);
+      if (!server) return this.unknownRemoteError(this.remotes[name]);
+      if (action === 'show') return this.showRemote(name, server);
+      const stale = this.staleRefs(name, server);
+      if (!stale.length) return [{ cls: 'term-muted', text: `Eskirgan branch yo‘q: ${name} bilan hammasi mos.` }];
+      stale.forEach(ref => this.dropTracking(ref));
+      return [
+        { cls: '', text: `Pruning ${name}` },
+        { cls: '', text: `URL: ${this.remotes[name]}` },
+        ...stale.map(ref => ({ cls: 'term-warn', text: ` * [pruned] ${ref}` }))
+      ];
+    }
+
+    // Yangi remote nomi yaroqlimi? null — ha. "a" va "a/b" birga bo‘lsa, "a/b/x" ref qaysi biriniki ekani noaniq qoladi
+    checkRemoteName(name, renamed) {
+      if (Object.hasOwn(this.remotes, name)) return [{ cls: 'term-err', text: `error: remote ${name} already exists.` }];
+      if (!this.isRefName(name)) return [{ cls: 'term-err', text: `fatal: '${name}' is not a valid remote name` }];
+      const others = this.remoteNames().filter(r => r !== renamed);
+      const outer = others.find(r => name.startsWith(`${r}/`));
+      if (outer) return [{ cls: 'term-err', text: `fatal: remote name '${name}' is a subset of existing remote '${outer}'` }];
+      const inner = others.find(r => r.startsWith(`${name}/`));
+      if (inner) return [{ cls: 'term-err', text: `fatal: remote name '${name}' is a superset of existing remote '${inner}'` }];
+      return null;
+    }
+
+    renameRemote(from, to) {
+      const refused = this.checkRemoteName(to, from);
+      if (refused) return refused;
+      for (const ref of this.remoteRefs(from)) {
+        const moved = to + ref.slice(from.length);
+        const [id, log] = [this.tracking[ref], this.trackingLog[ref]];
+        this.dropTracking(ref);
+        this.tracking[moved] = id;
+        this.trackingLog[moved] = log;
+      }
+      for (const link of Object.values(this.upstream)) if (link.remote === from) link.remote = to;
+      this.remotes[to] = this.remotes[from];
+      delete this.remotes[from];
+      return [{ cls: 'term-ok', text: `Remote nomi o‘zgardi: ${from} → ${to}` }];
+    }
+
+    // Shu remotening lokal tracking reflari
+    remoteRefs(name) {
+      return Object.keys(this.tracking).filter(ref => ref.startsWith(`${name}/`)).sort();
+    }
+
+    // Serverda o‘chirilgan branchlardan qolgan tracking reflar
+    staleRefs(name, server) {
+      return this.remoteRefs(name).filter(ref => !Object.hasOwn(server.branches, ref.slice(name.length + 1)));
+    }
+
+    showRemote(name, server) {
+      const rows = Object.keys(server.branches).map(b => [b, Object.hasOwn(this.tracking, `${name}/${b}`)
+        ? 'tracked' : `new (next fetch will store in remotes/${name})`]);
+      rows.push(...this.staleRefs(name, server).map(ref => [`refs/remotes/${ref}`, "stale (use 'git remote prune' to remove)"]));
+      rows.sort((a, b) => (a[0] < b[0] ? -1 : 1));
+      const width = Math.max(0, ...rows.map(([b]) => b.length));
+      const pulls = Object.keys(this.upstream).filter(b => this.upstream[b].remote === name).sort();
+      return [
+        `* remote ${name}`,
+        `  Fetch URL: ${this.remotes[name]}`,
+        `  Push  URL: ${this.remotes[name]}`,
+        `  HEAD branch: ${server.head || '(unknown)'}`,
+        ...(rows.length ? [`  Remote branch${rows.length > 1 ? 'es' : ''}:`, ...rows.map(([b, state]) => `    ${b.padEnd(width)} ${state}`)] : []),
+        ...(pulls.length
+          ? [`  Local branch${pulls.length > 1 ? 'es' : ''} configured for 'git pull':`, ...pulls.map(b => `    ${b} merges with remote ${this.upstream[b].branch}`)]
+          : [])
+      ].map(text => ({ cls: '', text }));
+    }
+
+    // git clone [-b branch] [-o remote] <url> [papka]. Joriy repozitoriyga tegmaydi, yonida yangi papka ochadi
+    cloneCommand(args) {
+      const known = { '-b': 'branch', '--branch': 'branch', '-o': 'origin', '--origin': 'origin' };
+      const opts = {};
+      const names = [];
+      for (let i = 0; i < args.length; i++) {
+        const [, flag, inline] = args[i].match(/^(--[^=]+)=(.*)$/) || [null, args[i]];
+        if (!flag.startsWith('-')) {
+          names.push(args[i]);
+          continue;
+        }
+        if (!Object.hasOwn(known, flag)) {
+          return [
+            { cls: 'term-err', text: `error: simulyatorda "git clone ${args[i]}" opsiyasi qo‘llab-quvvatlanmaydi.` },
+            { cls: 'term-muted', text: `Mavjud opsiyalar: ${Object.keys(known).join(', ')}` }
+          ];
+        }
+        const value = inline ?? args[++i];
+        if (!value) return [{ cls: 'term-err', text: `error: ${flag} requires a value` }];
+        opts[known[flag]] = value;
+      }
+      if (!names.length) return [{ cls: 'term-err', text: 'fatal: You must specify a repository to clone.' }, { cls: 'term-muted', text: 'Masalan: git clone https://github.com/jamoa/blog.git' }];
+      if (names.length > 2) return [{ cls: 'term-err', text: 'fatal: Too many arguments.' }];
+
+      const [url, path] = names;
+      const key = this.serverKey(url);
+      if (key === null) {
+        return [
+          { cls: 'term-err', text: `fatal: repository '${url}' does not exist` },
+          { cls: 'term-muted', text: 'Simulyator papkadan emas, faqat URL dan clone qiladi: git clone https://github.com/jamoa/blog.git' }
+        ];
+      }
+      const folder = path === undefined ? key.split('/').pop() : this.folderName(path);
+      if (['', '.', '..', '~'].includes(folder) || this.repos.has(folder)) {
+        return [{ cls: 'term-err', text: `fatal: destination path '${path ?? folder}' already exists and is not an empty directory.` }];
+      }
+      if (/[/\\]/.test(folder)) {
+        return [{ cls: 'term-err', text: `error: simulyatorda papka ichida papka ochilmaydi, bitta nom yozing: '${path}'` }];
+      }
+      const remote = opts.origin || 'origin';
+      if (!this.isRefName(remote)) return [{ cls: 'term-err', text: `fatal: '${remote}' is not a valid remote name` }];
+
+      if (!this.servers.has(key)) this.servers.set(key, this.sampleServer(key.split('/').pop()));
+      const server = this.servers.get(key);
+      if (!server.head) {
+        return [
+          { cls: 'term-err', text: `error: '${url}' — bo‘sh repozitoriy, simulyator uni clone qila olmaydi.` },
+          { cls: 'term-muted', text: 'Avval unga mavjud repozitoriydan branch yuboring (git remote add, git push), keyin clone qiling.' }
+        ];
+      }
+      const name = opts.branch || server.head;
+      const isBranch = Object.hasOwn(server.branches, name);
+      if (!isBranch && !Object.hasOwn(server.tags, name)) {
+        return [{ cls: 'term-err', text: `fatal: Remote branch ${name} not found in upstream ${remote}` }];
+      }
+
+      const headId = isBranch ? server.branches[name] : server.tags[name];
+      const commits = this.receiveCommits(server, [], [...Object.values(server.branches), ...Object.values(server.tags)]);
+      const { snapshot } = commits.find(c => c.id === headId);
+      const refs = Object.keys(server.branches).sort().map(b => [`${remote}/${b}`, server.branches[b]]);
+      this.repos.set(folder, {
+        head: isBranch ? name : headId,
+        detached: !isBranch,
+        branches: isBranch ? { [name]: headId } : {},
+        branchColors: { [server.head]: BRANCH_COLORS[0] },
+        tags: { ...server.tags },
+        files: { ...snapshot },
+        committedFiles: { ...snapshot },
+        staged: new Set(),
+        stashes: [],
+        op: null,
+        bisect: null,
+        reflog: [{ head: headId, action: `clone: from ${url}` }],
+        commits,
+        remotes: { [remote]: url },
+        tracking: Object.fromEntries(refs),
+        trackingLog: Object.fromEntries(refs.map(([ref, id]) => [ref, [id]])),
+        upstream: isBranch ? { [name]: { remote, branch: name } } : {}
+      });
+      return [
+        { cls: '', text: `Cloning into '${folder}'...` },
+        { cls: 'term-ok', text: 'done.' },
+        ...(isBranch ? [] : [{ cls: 'term-warn', text: `Note: switching to '${headId}'. You are in detached HEAD state.` }]),
+        { cls: 'term-muted', text: `Yangi repozitoriyga o‘tish: cd ${this.quoteFolder(folder)}` }
+      ];
+    }
+
+    // Hali hech kim ko‘rmagan URL uchun kichik tayyor loyiha
+    sampleServer(name) {
+      const commits = [];
+      const add = (message, parent, files, branch) => {
+        const id = genHash(this.counter++);
+        commits.push({
+          id,
+          message,
+          parents: parent ? [parent.id] : [],
+          branch,
+          lane: branch === 'main' ? 0 : 1,
+          snapshot: { ...(parent && parent.snapshot), ...files },
+          time: now(),
+          remote: true
+        });
+        return commits[commits.length - 1];
+      };
+      const root = add('chore: loyiha yaratildi', null, { 'README.md': `# ${name}` }, 'main');
+      const page = add('feat: index.html qo‘shildi', root, { 'index.html': `<h1>${name}</h1>` }, 'main');
+      const style = add('feat: style.css qo‘shildi', page, { 'style.css': 'h1 { color: teal; }' }, 'main');
+      const contact = add('feat: aloqa.html qo‘shildi', page, { 'aloqa.html': '<h1>Aloqa</h1>' }, 'feat/aloqa');
+      return { head: 'main', branches: { main: style.id, 'feat/aloqa': contact.id }, tags: {}, commits };
+    }
+
+    // Papkalar yonma-yon turadi: "blog", "blog/", "./blog", "../blog" va "~/blog" — bitta papka
+    folderName(path) {
+      return path.replace(/^(\.\.?|~)\/+(?=.)/, '').replace(/\/+$/, '');
+    }
+
+    quoteFolder(name) {
+      return /\s/.test(name) ? `"${name}"` : name;
+    }
+
+    changeFolder(args) {
+      const list = { cls: 'term-muted', text: `Mavjud papkalar: ${[...this.repos.keys()].map(f => (f === this.folder ? `${f} (shu yerdasiz)` : f)).join(', ')}` };
+      if (args.length > 1) return [{ cls: 'term-err', text: 'cd: too many arguments' }];
+      const folder = args.length ? this.folderName(args[0]) : '';
+      if (['', '..', '~'].includes(folder)) {
+        return [{ cls: 'term-muted', text: 'Simulyatorda faqat repozitoriylar orasida o‘tish mumkin: cd <papka>' }, list];
+      }
+      if (folder !== '.' && !this.repos.has(folder)) return [{ cls: 'term-err', text: `cd: no such file or directory: ${args[0]}` }, list];
+      if (folder !== '.' && folder !== this.folder) {
+        this.repos.set(this.folder, Object.fromEntries(REPO_FIELDS.map(f => [f, this[f]])));
+        Object.assign(this, this.repos.get(folder));
+        this.repos.set(folder, null);
+        this.folder = folder;
+      }
+      return [{ cls: 'term-ok', text: `Joriy papka: ~/${this.folder}` }];
+    }
+
+    // Barcha papkalarning holati (missiyalar qaysi papkada bajarilgani muhim emas)
+    allRepos() {
+      return [...this.repos.values()].map(state => state || this);
+    }
+
+    // ---------- teammate, fetch, pull, push ----------
 
     isRefName(name) {
       return /^(?![-/.])(?!.*(\.\.|\/\/|\/\.|@\{|\.lock(\/|$)))[^\s~^:?*[\\]+$/.test(name)
@@ -1050,27 +1451,48 @@
       return [
         { cls: 'term-err', text: `fatal: '${name}' does not appear to be a git repository` },
         { cls: 'term-err', text: 'fatal: Could not read from remote repository.' },
-        { cls: 'term-muted', text: 'Simulyatorda bitta remote bor: origin' }
+        this.remoteListHint()
       ];
+    }
+
+    remoteListHint() {
+      const names = this.remoteNames();
+      return { cls: 'term-muted', text: names.length ? `Mavjud remote: ${names.join(', ')}` : 'Remote yo‘q. Qo‘shish: git remote add origin <url>' };
     }
 
     // Hamkasb o‘z kompyuteridan push qilgandek: faqat server o‘zgaradi
     teammateCommit(args) {
       const usage = [{ cls: 'term-err', text: 'Foydalanish: teammate [fayl] ["matn"] [--branch nom]' }];
       const names = [];
-      let branch = 'main';
+      let branch = null;
       for (let i = 0; i < args.length; i++) {
         if (args[i] === '--branch') branch = args[++i] || '';
         else if (/^--?[a-z]\S*$/i.test(args[i])) return usage;
         else names.push(args[i]);
       }
       if (names.length > 2) return usage;
-      if (!this.isRefName(branch)) return [{ cls: 'term-err', text: `fatal: '${branch}' is not a valid branch name` }, ...usage];
+      if (branch !== null && !this.isRefName(branch)) return [{ cls: 'term-err', text: `fatal: '${branch}' is not a valid branch name` }, ...usage];
 
-      const { branches, commits } = this.remote;
-      const tipId = Object.hasOwn(branches, branch) ? branches[branch] : branches.main;
+      const remotes = this.remoteNames();
+      const remote = remotes.includes('origin') || remotes.length !== 1 ? 'origin' : remotes[0];
+      const server = this.serverOf(remote);
+      if (!server) {
+        return [
+          { cls: 'term-err', text: `error: hamkasb commit yubora olmaydi: ${remotes.includes(remote) ? `${remote} manzili noto‘g‘ri` : remotes.length ? 'origin nomli remote yo‘q' : 'bu repozitoriyda remote yo‘q'}.` },
+          this.remoteListHint()
+        ];
+      }
+      if (!server.head) {
+        return [
+          { cls: 'term-err', text: `error: hamkasb commit yubora olmaydi: ${remote} serveri hali bo‘sh.` },
+          { cls: 'term-muted', text: `Avval o‘zingiz yuboring: git push -u ${remote} ${this.detached ? '<branch>' : this.head}` }
+        ];
+      }
+      const { branches, commits } = server;
+      if (branch === null) branch = server.head;
+      const tipId = branches[Object.hasOwn(branches, branch) ? branch : server.head];
       const all = [...this.commits, ...commits];
-      const { snapshot } = all.find(c => c.id === tipId);
+      const { snapshot } = commits.find(c => c.id === tipId);
       let [file, text] = names;
       if (file === '__proto__' || /\s/.test(file || '')) return usage;
       for (let n = 1; !file; n++) {
@@ -1080,7 +1502,7 @@
       const exists = Object.hasOwn(snapshot, file);
       if (text === undefined) text = exists ? `${snapshot[file].replace(/\n?$/, '\n')}// hamkasb yangiladi\n` : `// ${file}\n`;
       if (exists && snapshot[file] === text) {
-        return [{ cls: 'term-muted', text: `nothing to commit: origin/${branch} dagi ${file} allaqachon shunday.` }];
+        return [{ cls: 'term-muted', text: `nothing to commit: ${remote}/${branch} dagi ${file} allaqachon shunday.` }];
       }
 
       const id = genHash(this.counter++);
@@ -1090,15 +1512,15 @@
         message,
         parents: [tipId],
         branch,
-        lane: branch === 'main' ? 0 : 1,
+        lane: branch === server.head ? 0 : 1,
         snapshot: { ...snapshot, [file]: text },
-        time: new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' }),
+        time: now(),
         remote: true // foydalanuvchi emas, hamkasb yozgan
       });
       branches[branch] = id;
       return [
-        { cls: 'term-ok', text: `Hamkasb origin dagi ${branch} branchiga commit yubordi: [${id}] ${message}` },
-        { cls: 'term-muted', text: branch === 'main' ? 'Ko‘rish: git fetch, qo‘shib olish: git pull' : `Olish: git fetch → git switch ${branch} (yoki shu branchda git pull)` }
+        { cls: 'term-ok', text: `Hamkasb ${remote} dagi ${branch} branchiga commit yubordi: [${id}] ${message}` },
+        { cls: 'term-muted', text: branch === server.head ? 'Ko‘rish: git fetch, qo‘shib olish: git pull' : `Olish: git fetch → git switch ${branch} (yoki shu branchda git pull)` }
       ];
     }
 
@@ -1124,26 +1546,11 @@
       delete this.trackingLog[ref];
     }
 
-    // Serverdagi commitlarni lokal bazaga ko‘chiradi, tartib saqlanadi: parent har doim oldin turadi
-    receiveCommits(tips) {
-      const { commits } = this.remote;
-      const wanted = new Set();
-      const queue = [...tips];
-      while (queue.length) {
-        const c = commits.find(x => x.id === queue[queue.length - 1]);
-        queue.pop();
-        if (!c || wanted.has(c.id)) continue;
-        wanted.add(c.id);
-        queue.push(...c.parents);
-      }
-      this.commits.push(...commits.filter(c => wanted.has(c.id)));
-      this.remote.commits = commits.filter(c => !wanted.has(c.id));
-    }
-
     // Faqat tracking reflar va commitlar yangilanadi. names bo‘sh bo‘lsa, barcha branchlar olinadi
     fetchFrom(remoteName, names, prune) {
-      if (remoteName !== undefined && remoteName !== 'origin') return { error: this.unknownRemoteError(remoteName) };
-      const { url, branches, tags } = this.remote;
+      const server = this.serverOf(remoteName);
+      if (!server) return { error: this.unknownRemoteError(Object.hasOwn(this.remotes, remoteName) ? this.remotes[remoteName] : remoteName) };
+      const { branches, tags } = server;
       const special = names.find(n => /^\+|:/.test(n) || n === 'HEAD' || (!Object.hasOwn(branches, n) && Object.hasOwn(tags, n)));
       if (special) {
         return { error: [{ cls: 'term-err', text: `error: simulyatorda fetch va pull faqat branch nomini qabul qiladi: '${special}'` }] };
@@ -1153,23 +1560,22 @@
 
       const rows = [];
       if (prune && !names.length) {
-        for (const ref of Object.keys(this.tracking).sort()) {
-          if (Object.hasOwn(branches, ref.slice('origin/'.length))) continue;
+        for (const ref of this.staleRefs(remoteName, server)) {
           this.dropTracking(ref);
           rows.push(this.refRow('-', '[deleted]', '(none)    ', ref));
         }
       }
       const targets = names.length ? [...new Set(names)] : Object.keys(branches).sort();
-      this.receiveCommits(targets.map(b => branches[b]));
+      this.commits.push(...this.receiveCommits(server, this.commits, targets.map(b => branches[b])));
       if (names.length) rows.push(...targets.map(b => this.refRow('*', 'branch', b.padEnd(10), 'FETCH_HEAD')));
       for (const b of targets) {
-        const ref = `origin/${b}`;
+        const ref = `${remoteName}/${b}`;
         const old = Object.hasOwn(this.tracking, ref) ? this.tracking[ref] : null;
         if (old === branches[b]) continue;
         rows.push(old ? this.updateRow(old, branches[b], b.padEnd(10), ref) : this.refRow('*', '[new branch]', b.padEnd(10), ref));
         this.setTracking(ref, branches[b]);
       }
-      return { lines: rows.length ? [{ cls: '', text: `From ${url}` }, ...rows] : [] };
+      return { lines: rows.length ? [{ cls: '', text: `From ${this.fetchUrl(this.remotes[remoteName])}` }, ...rows] : [] };
     }
 
     fetchCommand(args) {
@@ -1178,12 +1584,30 @@
       if (opts.includes('all') && names.length) {
         return [{ cls: 'term-err', text: 'fatal: fetch --all does not take a repository argument' }];
       }
-      const res = this.fetchFrom(names[0], names.slice(1), opts.includes('prune'));
+      const upToDate = name => ({ cls: 'term-muted', text: `Yangilik yo‘q: ${name} dagi hamma narsa sizda bor.` });
+      if (opts.includes('all') && this.remoteNames().length) {
+        return this.remoteNames().flatMap(name => {
+          const { error: failed, lines } = this.fetchFrom(name, [], opts.includes('prune'));
+          return [
+            { cls: '', text: `Fetching ${name}` },
+            ...(failed ? [...failed, { cls: 'term-err', text: `error: could not fetch ${name}` }] : lines.length ? lines : [upToDate(name)])
+          ];
+        });
+      }
+      const remote = names[0] ?? this.defaultRemote();
+      if (remote === null) {
+        return [
+          { cls: 'term-err', text: 'fatal: No remote repository specified.  Please, specify either a URL or a' },
+          { cls: 'term-err', text: 'remote name from which new revisions should be fetched.' },
+          this.remoteListHint()
+        ];
+      }
+      const res = this.fetchFrom(remote, names.slice(1), opts.includes('prune'));
       if (res.error) return res.error;
-      return res.lines.length ? res.lines : [{ cls: 'term-muted', text: 'Yangilik yo‘q: origin dagi hamma narsa sizda bor.' }];
+      return res.lines.length ? res.lines : [upToDate(remote)];
     }
 
-    // git merge-base --fork-point: origin da keyin tashlab yuborilgan commitlar pull --rebase da qayta ko‘chirilmasligi uchun
+    // git merge-base --fork-point: serverda keyin tashlab yuborilgan commitlar pull --rebase da qayta ko‘chirilmasligi uchun
     forkPoint(ref) {
       if (!Object.hasOwn(this.trackingLog, ref)) return null;
       const log = this.trackingLog[ref];
@@ -1226,19 +1650,21 @@
         }
       }
 
-      const tracked = !this.detached && Object.hasOwn(this.upstream, this.head) ? this.upstream[this.head] : null;
-      const from = names[1] ?? tracked;
-      const fork = strategy === 'rebase' && !this.detached && from ? this.forkPoint(`origin/${from}`) : null;
-      const fetched = this.fetchFrom(names[0], names.slice(1), false);
+      const tracked = this.trackedBranch();
+      const remote = names[0] ?? this.defaultRemote();
+      if (remote === null) return this.noPullSource();
+      const from = names[1] ?? (tracked && tracked.remote === remote ? tracked.branch : null);
+      const fork = strategy === 'rebase' && !this.detached && from ? this.forkPoint(`${remote}/${from}`) : null;
+      const fetched = this.fetchFrom(remote, names.slice(1), false);
       if (fetched.error) return fetched.error;
-      const { url, branches } = this.remote;
+      const { branches } = this.serverOf(remote);
       if (!from) return [...fetched.lines, ...this.noPullSource(names[0])];
       if (!Object.hasOwn(branches, from)) {
         return [
           ...fetched.lines,
           { cls: 'term-err', text: `Your configuration specifies to merge with the ref 'refs/heads/${from}'` },
           { cls: 'term-err', text: 'from the remote, but no such ref was fetched.' },
-          { cls: 'term-muted', text: `Serverda '${from}' branchi yo‘q (o‘chirilgan). Qayta yuborish: git push origin ${this.head}` }
+          { cls: 'term-muted', text: `Serverda '${from}' branchi yo‘q (o‘chirilgan). Qayta yuborish: git push ${remote} ${this.head}` }
         ];
       }
       if (this.op) return [...fetched.lines, ...this.pausedOpError()];
@@ -1259,9 +1685,9 @@
         return [
           ...fetched.lines,
           { cls: 'term-err', text: 'fatal: Need to specify how to reconcile divergent branches.' },
-          { cls: 'term-muted', text: 'Sizda ham, origin da ham yangi commitlar bor. Usulni tanlang:' },
+          { cls: 'term-muted', text: `Sizda ham, ${remote} da ham yangi commitlar bor. Usulni tanlang:` },
           { cls: 'term-muted', text: '  git pull --no-rebase   — merge commit yaratiladi' },
-          { cls: 'term-muted', text: '  git pull --rebase      — commitlaringiz origin dagilar ustiga ko‘chiriladi' },
+          { cls: 'term-muted', text: `  git pull --rebase      — commitlaringiz ${remote} dagilar ustiga ko‘chiriladi` },
           { cls: 'term-muted', text: '  git pull --ff-only     — faqat fast-forward, ajralgan bo‘lsa rad etiladi' }
         ];
       }
@@ -1272,8 +1698,8 @@
       return [
         ...fetched.lines,
         ...this.mergeCommit(srcId, {
-          source: `origin/${from}`,
-          message: `Merge branch '${from}' of ${url}${this.mergeInto()}`,
+          source: `${remote}/${from}`,
+          message: `Merge branch '${from}' of ${this.fetchUrl(this.remotes[remote])}${this.mergeInto()}`,
           action,
           remote: true,
           noFf: ff === 'no-ff' && strategy !== 'rebase'
@@ -1291,6 +1717,7 @@
             : 'Avval branchga o‘ting: git switch main' }
         ];
       }
+      const remote = remoteName || this.defaultRemote() || this.remoteNames()[0];
       return [
         ...(remoteName
           ? [
@@ -1300,8 +1727,12 @@
               { cls: 'term-err', text: 'There is no tracking information for the current branch.' },
               { cls: 'term-err', text: 'Please specify which branch you want to merge with.' }
             ]),
-        { cls: 'term-muted', text: 'Branchni ko‘rsating: git pull origin <branch>' },
-        { cls: 'term-muted', text: `yoki shu branchni origin ga bog‘lang: git push -u origin ${this.head}` }
+        ...(remote
+          ? [
+              { cls: 'term-muted', text: `Branchni ko‘rsating: git pull ${remote} <branch>` },
+              { cls: 'term-muted', text: `yoki shu branchni ${remote} ga bog‘lang: git push -u ${remote} ${this.head}` }
+            ]
+          : [this.remoteListHint()])
       ];
     }
 
@@ -1314,7 +1745,17 @@
       const has = o => opts.includes(o);
       if (has('delete') && has('tags')) return [{ cls: 'term-err', text: "fatal: options '--delete' and '--tags' cannot be used together" }];
       if (has('delete') && names.length < 2) return [{ cls: 'term-err', text: "fatal: --delete doesn't make sense without any refs" }];
-      if (names.length && names[0] !== 'origin') return this.unknownRemoteError(names[0]);
+      const fallback = this.defaultRemote();
+      const remote = names[0] ?? fallback;
+      if (remote === null) {
+        return [
+          { cls: 'term-err', text: 'fatal: No configured push destination.' },
+          this.remoteListHint(),
+          ...(this.remoteNames().length ? [{ cls: 'term-muted', text: 'Qaysi biriga yuborishni yozing: git push <remote> <branch>' }] : [])
+        ];
+      }
+      if (!Object.hasOwn(this.remotes, remote)) return this.unknownRemoteError(remote);
+      const url = this.shownUrl(this.remotes[remote]);
 
       let specs = [];
       for (let i = 1; i < names.length; i++) specs.push(names[i] === 'tag' && names[i + 1] ? `refs/tags/${names[++i]}` : names[i]);
@@ -1323,17 +1764,20 @@
         specs = specs.map(r => `:${r}`);
       }
       if (!specs.length && !has('tags')) {
-        const refused = this.checkSimplePush();
+        const refused = this.checkSimplePush(remote, fallback);
         if (refused) return refused;
         specs = [`refs/heads/${this.head}`];
       }
 
+      const server = this.serverOf(remote);
+      if (!server) return this.unknownRemoteError(this.remotes[remote]);
+
       // Avval barcha reflar aniqlanadi: bittasi noto‘g‘ri bo‘lsa, hech narsa yuborilmaydi
-      const failed = { cls: 'term-err', text: `error: failed to push some refs to '${this.remote.url}'` };
+      const failed = { cls: 'term-err', text: `error: failed to push some refs to '${url}'` };
       const updates = new Map();
       const errors = [];
       for (const spec of specs) {
-        const update = this.parseRefspec(spec);
+        const update = this.parseRefspec(spec, server, remote);
         if (update.fatal) return update.fatal;
         const key = `refs/${update.kind}/${update.dst}`;
         if (update.error) errors.push(...update.error);
@@ -1345,9 +1789,12 @@
         for (const t of Object.keys(this.tags).sort()) {
           const key = `refs/tags/${t}`;
           if (updates.has(key)) continue;
-          const update = this.parseRefspec(key);
+          const update = this.parseRefspec(key, server, remote);
           if (update.fatal) return update.fatal; // tag nomi yaroqsiz
           updates.set(key, update);
+        }
+        if (!updates.size && !server.commits.length) {
+          return [{ cls: 'term-err', text: 'No refs in common and none specified; doing nothing.' }, failed];
         }
       }
 
@@ -1356,7 +1803,7 @@
       const hints = new Set();
       const linked = [];
       for (const u of updates.values()) {
-        const reason = this.checkPush(u, has('lease'), has('force') || u.force);
+        const reason = this.checkPush(u, server, remote, has('lease'), has('force') || u.force);
         const from = u.id ? u.label : u.dst;
         const to = u.id ? u.dst : '';
         if (reason) {
@@ -1364,9 +1811,9 @@
           hints.add(reason.hint);
           continue;
         }
-        const refs = this.remote[u.kind === 'heads' ? 'branches' : 'tags'];
+        const refs = server[u.kind === 'heads' ? 'branches' : 'tags'];
         const old = Object.hasOwn(refs, u.dst) ? refs[u.dst] : null;
-        const ref = `origin/${u.dst}`;
+        const ref = `${remote}/${u.dst}`;
         if (!u.id) {
           delete refs[u.dst];
           if (u.kind === 'heads') this.dropTracking(ref);
@@ -1379,17 +1826,20 @@
           const known = u.kind === 'heads' && this.commits.some(c => c.id === old);
           done.push(known ? this.updateRow(old, u.id, from, to) : this.refRow('+', `${old}...${u.id}`, from, to, 'forced update'));
         }
+        server.commits.push(...this.missingCommits(this.commits, server.commits, [u.id]));
         refs[u.dst] = u.id;
         if (u.kind !== 'heads') continue;
         this.setTracking(ref, u.id);
         if (has('upstream') && u.srcBranch) {
-          this.upstream[u.srcBranch] = u.dst;
+          this.upstream[u.srcBranch] = { remote, branch: u.dst };
           linked.push({ cls: 'term-muted', text: `branch '${u.srcBranch}' set up to track '${ref}'.` });
         }
       }
+      // GitHub kabi: bo‘sh serverga birinchi kelgan branch asosiy bo‘ladi
+      if (!server.head) server.head = Object.hasOwn(server.branches, 'main') ? 'main' : Object.keys(server.branches)[0] || null;
       if (!done.length && !rejected.length) return [...linked, { cls: 'term-muted', text: 'Everything up-to-date' }];
       return [
-        { cls: '', text: `To ${this.remote.url}` },
+        { cls: '', text: `To ${url}` },
         ...done,
         ...rejected,
         ...linked,
@@ -1398,33 +1848,36 @@
       ];
     }
 
-    // Refspec berilmagan push (push.default = simple): faqat bir xil nomli upstreamga yuboriladi
-    checkSimplePush() {
+    // Refspec berilmagan push (push.default = simple): faqat bir xil nomli upstreamga yuboriladi.
+    // Branch bog‘lanmagan boshqa remotega esa o‘z nomi bilan ketadi
+    checkSimplePush(remote, fallback) {
       if (this.detached) {
         return [
           { cls: 'term-err', text: 'fatal: You are not currently on a branch.' },
-          { cls: 'term-muted', text: 'Mavjud branchga yuborish: git push origin HEAD:<branch>' }
+          { cls: 'term-muted', text: `Mavjud branchga yuborish: git push ${remote} HEAD:<branch>` }
         ];
       }
-      if (!Object.hasOwn(this.upstream, this.head)) {
+      if (remote !== fallback) return null;
+      const tracked = this.trackedBranch();
+      if (!tracked) {
         return [
           { cls: 'term-err', text: `fatal: The current branch ${this.head} has no upstream branch.` },
-          { cls: 'term-muted', text: `Yuborish va origin ga bog‘lash: git push -u origin ${this.head}` }
+          { cls: 'term-muted', text: `Yuborish va ${remote} ga bog‘lash: git push -u ${remote} ${this.head}` }
         ];
       }
-      if (this.upstream[this.head] !== this.head) {
+      if (tracked.branch !== this.head) {
         return [
           { cls: 'term-err', text: 'fatal: The upstream branch of your current branch does not match' },
           { cls: 'term-err', text: 'the name of your current branch.' },
-          { cls: 'term-muted', text: `Upstreamga yuborish: git push origin HEAD:${this.upstream[this.head]}` },
-          { cls: 'term-muted', text: 'O‘z nomi bilan yuborish: git push origin HEAD' }
+          { cls: 'term-muted', text: `Upstreamga yuborish: git push ${remote} HEAD:${tracked.branch}` },
+          { cls: 'term-muted', text: `O‘z nomi bilan yuborish: git push ${remote} HEAD` }
         ];
       }
       return null;
     }
 
     // "[+]src[:dst]" yoki ":dst" -> { id, src, label, srcBranch, kind: 'heads' | 'tags', dst, force }. id = null — o‘chirish
-    parseRefspec(spec) {
+    parseRefspec(spec, { branches, tags }, remote) {
       const force = spec.startsWith('+');
       const parts = (force ? spec.slice(1) : spec).split(':');
       const [src, dst] = parts;
@@ -1433,7 +1886,6 @@
         return { fatal: [{ cls: 'term-err', text: `error: simulyatorda "${spec}" (matching) refspec qo‘llab-quvvatlanmaydi.` }] };
       }
       if (parts.length > 2 || (!src && !dst) || dst === '') return invalid;
-      const { branches, tags } = this.remote;
       const full = dst && dst.match(/^refs\/(heads|tags)\/(.+)$/);
       const name = full ? full[2] : dst;
       if (dst && !this.isRefName(name)) return invalid;
@@ -1453,7 +1905,7 @@
         return {
           error: [
             { cls: 'term-err', text: 'error: The destination you provided is not a full refname (i.e., starting with "refs/").' },
-            { cls: 'term-muted', text: `Serverda yangi branch ochish: git push origin ${src}:refs/heads/${dst || '<branch>'}` }
+            { cls: 'term-muted', text: `Serverda yangi branch ochish: git push ${remote} ${src}:refs/heads/${dst || '<branch>'}` }
           ]
         };
       }
@@ -1479,23 +1931,23 @@
     }
 
     // Server push ni qabul qiladimi? null — ha, aks holda rad etish sababi
-    checkPush({ id, kind, dst }, lease, force) {
-      const refs = this.remote[kind === 'heads' ? 'branches' : 'tags'];
+    checkPush({ id, kind, dst }, server, remote, lease, force) {
+      const refs = server[kind === 'heads' ? 'branches' : 'tags'];
       const old = Object.hasOwn(refs, dst) ? refs[dst] : null;
       if (old === id) return null;
       if (lease && !force) {
-        const ref = `origin/${dst}`;
+        const ref = `${remote}/${dst}`;
         const expected = kind === 'heads' && Object.hasOwn(this.tracking, ref) ? this.tracking[ref] : null;
         if (expected !== old) {
           return { text: 'stale info', hint: 'Server siz oxirgi marta olgan holatda emas. Avval git fetch qilib, yangi commitlarni ko‘ring.' };
         }
       }
-      if (!id && kind === 'heads' && dst === 'main') {
-        return { remote: true, text: 'refusing to delete the current branch: refs/heads/main', hint: 'main — serverdagi asosiy branch, uni o‘chirib bo‘lmaydi.' };
+      if (!id && kind === 'heads' && dst === server.head) {
+        return { remote: true, text: `refusing to delete the current branch: refs/heads/${dst}`, hint: `${dst} — serverdagi asosiy branch, uni o‘chirib bo‘lmaydi.` };
       }
       if (!id || !old || lease || force) return null;
       if (kind === 'tags') {
-        return { text: 'already exists', hint: `Bu tag serverda boshqa commitda turibdi. Ko‘chirish: git push --force origin ${dst}` };
+        return { text: 'already exists', hint: `Bu tag serverda boshqa commitda turibdi. Ko‘chirish: git push --force ${remote} ${dst}` };
       }
       if (!this.commits.some(c => c.id === old)) {
         return { text: 'fetch first', hint: 'Serverda sizda yo‘q commitlar bor. Avval git pull qiling, keyin qayta push qiling.' };
@@ -1508,8 +1960,9 @@
 
     // git status uchun: joriy branch upstreamdan qancha oldinda yoki orqada
     upstreamStatus() {
-      if (this.detached || !Object.hasOwn(this.upstream, this.head)) return [];
-      const ref = `origin/${this.upstream[this.head]}`;
+      const tracked = this.trackedBranch();
+      if (!tracked) return [];
+      const ref = `${tracked.remote}/${tracked.branch}`;
       if (!Object.hasOwn(this.tracking, ref)) {
         return [{ cls: 'term-warn', text: `Your branch is based on '${ref}', but the upstream is gone.` }];
       }
@@ -1654,6 +2107,7 @@
       const tested = new Set([...good].filter(id => this.isAncestor(id, bad)).flatMap(id => [...this.ancestors(id)]));
       for (const id of good) {
         const base = this.mergeBase(id, bad);
+        if (!base) continue; // tarixlar bog‘lanmagan: tekshiradigan umumiy ajdod yo‘q
         if (base === bad) {
           return bad === expected
             ? [
@@ -2043,7 +2497,7 @@
         if (!chain.length) return;
         const mergeRows = commits.filter(c => chain.includes(c.parents[1])).map(c => row.get(c.id) + 1);
         const start = Math.min(row.get(tipId), ...mergeRows);
-        const end = id ? row.get(id) - 1 : commits.length - 1;
+        const end = id ? row.get(id) - 1 : row.get(chain[chain.length - 1]);
         const isFree = l => (taken[l] || []).every(([a, b]) => end < a || start > b);
         let lane = Math.max(minLane, this.getCommit(tipId).lane ? 1 : 0);
         if (minLane === 0 && this.branches.main === tipId) lane = 0;
@@ -2153,7 +2607,7 @@
           nodes += `<text x="${badgeX + 6}" y="${p.y + 15.5}" fill="#f59e0b" font-size="10" font-family="JetBrains Mono, monospace" font-weight="700">${escapeXml(label)}</text>`;
           badgeX += w + 6;
         });
-        // origin/* badge lokal branchdan farqli: kulrang va uzuq chiziqli
+        // remote/* badge lokal branchdan farqli: kulrang va uzuq chiziqli
         remoteLabels.forEach(r => {
           const w = Math.max(44, r.length * 6.8 + 14);
           nodes += `<rect x="${badgeX}" y="${p.y + 4}" width="${w}" height="17" rx="5" fill="#94a3b8" fill-opacity="0.08" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 2" />`;

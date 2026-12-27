@@ -577,12 +577,12 @@
             <div class="terminal-dots">
               <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
             </div>
-            <span class="terminal-title">~/loyiha — git-sim</span>
+            <span class="terminal-title" id="termTitle"></span>
             <span style="width:32px"></span>
           </div>
           <div class="terminal-output" id="termOutput"></div>
           <div class="terminal-input-row">
-            <span class="term-prompt" id="termPrompt">loyiha (${escapeHtml(sim.head)}) $</span>
+            <span class="term-prompt" id="termPrompt"></span>
             <input type="text" class="terminal-input" id="termInput" placeholder="git status" autocomplete="off" spellcheck="false" />
           </div>
         </div>
@@ -598,7 +598,7 @@
       </div>
 
       <div class="quick-cmds">
-        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git log', 'git reflog', 'help']
+        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git remote -v', 'git clone https://github.com/jamoa/blog.git', 'git log', 'git reflog', 'help']
           .map(cmd => `<button class="quick-cmd-chip" data-quick-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button>`).join('')}
       </div>
 
@@ -692,7 +692,10 @@
       out.scrollTop = out.scrollHeight;
 
       const prompt = document.getElementById('termPrompt');
-      if (prompt) prompt.textContent = `loyiha (${sim.detached ? 'HEAD' : sim.head}) $`;
+      if (prompt) prompt.textContent = `${sim.folder} (${sim.detached ? 'HEAD' : sim.head}) $`;
+
+      const title = document.getElementById('termTitle');
+      if (title) title.textContent = `~/${sim.folder} — git-sim`;
 
       const gc = document.getElementById('graphCanvas');
       if (gc) drawGraph(gc);
@@ -721,7 +724,7 @@
       const mg = document.getElementById('missionsGrid');
       if (mg) {
         mg.innerHTML = missions.map(m => {
-          const ok = m.check(sim);
+          const ok = sim.allRepos().some(repo => m.check(repo));
           return `
             <div class="mission-card ${ok ? 'done' : ''}">
               <div class="mission-head">

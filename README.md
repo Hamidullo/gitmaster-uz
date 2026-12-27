@@ -33,22 +33,25 @@ Qo'llab-quvvatlanadigan buyruqlar:
 
 | Guruh | Buyruqlar |
 |---|---|
-| Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `clear`, `help` |
+| Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `cd`, `clear`, `help` |
 | Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `commit` |
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
 | Bekor qilish | `git reset`, `revert`, `stash` |
-| Remote | `git fetch`, `pull`, `push`, `teammate` |
+| Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `teammate` |
 | Tarix | `git log`, `reflog`, `tag`, `bisect` |
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
 
 `origin` serveri ham simulyatsiya qilingan: u brauzer ichida turadi va internetga hech narsa yuborilmaydi. `teammate [fayl] ["matn"] [--branch nom]` Git buyrug'i emas, u hamkasb nomidan to'g'ridan-to'g'ri `origin` ga commit yozadi. Shundan keyin `git fetch`, `git pull` va rad etilgan `git push` ni sinab ko'rish mumkin.
 
+`git clone <url>` yangi papkada alohida repozitoriy ochadi, `cd <papka>` esa repozitoriylar orasida o'tkazadi. Notanish URL uchun simulyator kichik namuna loyiha yaratadi. `git remote add` bilan qo'shilgan yangi URL esa endi ochilgan bo'sh server hisoblanadi: unga `git push -u <nom> main` bilan commit yuboring.
+
 Haqiqiy Git'dan farqlari:
 
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
+- `git clone` yangi papkani joriy papka ichida emas, uning yonida ochadi. Bo'sh repozitoriyni clone qilib bo'lmaydi.
 - `git bisect run` haqiqiy testni (masalan, `npm test`) ishga tushirmaydi. Shart fayl bo'yicha yoziladi: `git bisect run test ! -f bug.js` yoki `git bisect run grep -q "matn" app.js`.
 
 ## Loyiha tuzilishi

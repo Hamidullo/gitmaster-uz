@@ -189,7 +189,7 @@ window.GIT_MISSIONS = [
     title: '1. Birinchi yangi commit',
     desc: 'Fayl yarating, stage qiling va yangi commit yozing.',
     hint: 'touch app.js → git add . → git commit -m "feat: app"',
-    check: (state) => state.commits.filter(c => !c.remote).length >= 2 // hamkasb va pull yaratgan commitlar hisobga olinmaydi
+    check: (state) => state.commits.some(c => !c.remote && c.parents.length) // boshlang‘ich, clone, hamkasb va pull commitlari hisobga olinmaydi
   },
   {
     id: 'm-branch',
