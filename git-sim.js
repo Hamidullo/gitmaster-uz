@@ -31,6 +31,151 @@
 
   const now = () => new Date().toLocaleTimeString('uz-UZ', { hour: '2-digit', minute: '2-digit' });
 
+  const EMAILS = { Siz: 'siz@loyiha.uz', Hamkasb: 'hamkasb@loyiha.uz' };
+
+  // ---------- Qatorma-qator diff ----------
+
+  // Oxiridagi bitta yangi qator belgisi alohida qator hisoblanmaydi
+  const splitLines = text => (text ? text.replace(/\n$/, '').split('\n') : []);
+
+  // Eng uzun umumiy ketma-ketlik (LCS) bo‘yicha diff.
+  // Natija: eski faylda o‘chirilgan (ca) va yangi faylda qo‘shilgan (cb) qatorlar belgisi
+  function diffLines(a, b, ignoreSpace = false) {
+    const key = ignoreSpace ? line => line.replace(/\s+/g, '') : line => line;
+    const x = a.map(key);
+    const y = b.map(key);
+    const ca = new Array(a.length).fill(false);
+    const cb = new Array(b.length).fill(false);
+    let start = 0;
+    while (start < x.length && start < y.length && x[start] === y[start]) start++;
+    let [endX, endY] = [x.length, y.length];
+    while (endX > start && endY > start && x[endX - 1] === y[endY - 1]) { endX--; endY--; }
+    const [n, m] = [endX - start, endY - start];
+
+    // Juda katta farqda hisoblab o‘tirmaymiz: o‘rtadagi hamma qator almashgan deb olinadi
+    if (n * m > 4e6) {
+      ca.fill(true, start, endX);
+      cb.fill(true, start, endY);
+      return { ca, cb };
+    }
+
+    // common[i][j] — x[start+i...] va y[start+j...] dagi umumiy qatorlar soni
+    const common = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) {
+      for (let j = m - 1; j >= 0; j--) {
+        common[i][j] = x[start + i] === y[start + j]
+          ? common[i + 1][j + 1] + 1
+          : Math.max(common[i + 1][j], common[i][j + 1]);
+      }
+    }
+    for (let i = 0, j = 0; i < n || j < m;) {
+      if (i < n && j < m && x[start + i] === y[start + j]) { i++; j++; }
+      else if (j === m || (i < n && common[i + 1][j] >= common[i][j + 1])) ca[start + i++] = true;
+      else cb[start + j++] = true;
+    }
+    slideDown(x, ca, cb);
+    slideDown(y, cb, ca);
+    return { ca, cb };
+  }
+
+  // Faqat qo‘shilgan (yoki faqat o‘chirilgan) blokni imkon boricha pastga suradi:
+  // oxiriga qo‘shilgan funksiya oldingi "}" dan emas, o‘z boshidan boshlab ko‘rinadi
+  function slideDown(lines, changed, other) {
+    for (let i = 0, j = 0; i < lines.length; i++, j++) {
+      let end = i;
+      while (changed[end]) end++;
+      if (end > i && !other[j]) {
+        while (end < lines.length && !changed[end] && !other[j] && lines[i] === lines[end]) {
+          changed[i++] = false;
+          changed[end++] = true;
+          j++;
+        }
+        while (changed[end]) end++;
+      }
+      while (other[j]) j++;
+      i = end;
+    }
+  }
+
+  // Unified format, 3 qator kontekst
+  function unifiedHunks(a, b, { ca, cb }) {
+    const changes = [];
+    for (let i = 0, j = 0; i < a.length || j < b.length; i++, j++) {
+      const c = { i1: i, i2: j };
+      while (ca[i]) i++;
+      while (cb[j]) j++;
+      if (i > c.i1 || j > c.i2) changes.push({ ...c, end1: i, end2: j });
+    }
+    const groups = [];
+    for (const c of changes) {
+      const last = groups[groups.length - 1];
+      if (last && c.i1 - last[last.length - 1].end1 <= 6) last.push(c);
+      else groups.push([c]);
+    }
+    const range = (from, to) => (to - from === 1 ? `${from + 1}` : `${to > from ? from + 1 : from},${to - from}`);
+    const lines = [];
+    for (const group of groups) {
+      const [first, last] = [group[0], group[group.length - 1]];
+      const s1 = Math.max(first.i1 - 3, 0);
+      const s2 = Math.max(first.i2 - 3, 0);
+      const post = Math.min(3, a.length - last.end1, b.length - last.end2);
+      let title = '';
+      for (let i = s1 - 1; i >= 0 && !title; i--) {
+        if (/^[A-Za-z_$]/.test(a[i])) title = ` ${a[i].slice(0, 80).trimEnd()}`;
+      }
+      lines.push({ cls: 'term-muted', text: `@@ -${range(s1, last.end1 + post)} +${range(s2, last.end2 + post)} @@${title}` });
+      let j = s2;
+      const context = to => { while (j < to) lines.push({ cls: '', text: ` ${b[j++]}` }); };
+      for (const c of group) {
+        context(c.i2);
+        for (let i = c.i1; i < c.end1; i++) lines.push({ cls: 'term-err', text: `-${a[i]}` });
+        while (j < c.end2) lines.push({ cls: 'term-ok', text: `+${b[j++]}` });
+      }
+      context(last.end2 + post);
+    }
+    return lines;
+  }
+
+  // Snapshotdagi fayl mazmuni; "toString" kabi nomlar uchun ham to‘g‘ri ishlaydi
+  const fileIn = (snap, file) => (Object.hasOwn(snap, file) ? snap[file] : undefined);
+
+  // "diff --git" bloki
+  function fileDiff(file, before, after, header = `diff --git a/${file} b/${file}`) {
+    const a = splitLines(before);
+    const b = splitLines(after);
+    const hunks = unifiedHunks(a, b, diffLines(a, b));
+    return [
+      header,
+      ...(before === undefined ? ['new file mode 100644'] : []),
+      ...(after === undefined ? ['deleted file mode 100644'] : []),
+      ...(hunks.length ? [before === undefined ? '--- /dev/null' : `--- a/${file}`, after === undefined ? '+++ /dev/null' : `+++ b/${file}`] : [])
+    ].map(text => ({ cls: 'term-muted', text })).concat(hunks);
+  }
+
+  // "git show --stat": fayl nomi, o‘zgargan qatorlar soni va +/- grafigi
+  function diffStat(before, after, files) {
+    if (!files.length) return [];
+    const rows = files.map(file => {
+      const { ca, cb } = diffLines(splitLines(fileIn(before, file)), splitLines(fileIn(after, file)));
+      return { file, add: cb.filter(Boolean).length, del: ca.filter(Boolean).length };
+    });
+    const max = Math.max(...rows.map(r => r.add + r.del));
+    const nameWidth = Math.max(...rows.map(r => r.file.length));
+    const digits = String(max).length;
+    const bar = (sign, n) => sign.repeat(max > 40 ? Math.ceil((n * 40) / max) : n); // keng faylda grafik siqiladi
+    const lines = rows.map(({ file, add, del }) => {
+      const count = String(add + del).padStart(digits);
+      return ` ${file.padEnd(nameWidth)} | ${count}${add + del ? ' ' : ''}${bar('+', add)}${bar('-', del)}`;
+    });
+    const added = rows.reduce((n, r) => n + r.add, 0);
+    const deleted = rows.reduce((n, r) => n + r.del, 0);
+    const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+    let summary = ` ${count(files.length, 'file')} changed`;
+    if (added || !deleted) summary += `, ${count(added, 'insertion')}(+)`;
+    if (deleted || !added) summary += `, ${count(deleted, 'deletion')}(-)`;
+    return [...lines, summary].map(text => ({ cls: '', text }));
+  }
+
   class GitSimulator {
     constructor() {
       this.reset();
@@ -65,7 +210,8 @@
           branch: 'main',
           lane: 0,
           snapshot: { ...this.committedFiles },
-          time: now()
+          time: now(),
+          author: 'Siz'
         }
       ];
       // Serverlar barcha papkalar uchun umumiy. Undagi yangi commitlar fetch qilinmaguncha this.commits ga tushmaydi
@@ -160,6 +306,8 @@
             { cls: 'term-muted', text: '  git push [-u] [remote] [branch] — commitlarni serverga yuborish' },
             { cls: 'term-muted', text: '  git push --force-with-lease | --delete <branch> | --tags' },
             { cls: 'term-muted', text: '  git log [--oneline] [A..B] — tarixni ko‘rish' },
+            { cls: 'term-muted', text: '  git show [--stat|--name-only|--oneline|-s] [rev|rev:fayl] [-- fayl] — commitni ko‘rish' },
+            { cls: 'term-muted', text: '  git blame [-L a,b] [-w] [rev] <fayl> — har bir qatorni kim va qaysi commitda yozgan' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
             { cls: 'term-muted', text: '  clear                      — terminalni tozalash' }
           ]
@@ -190,7 +338,7 @@
         const content = echoMatch[1];
         const file = echoMatch[2];
         const append = input.includes('>>');
-        this.files[file] = append && this.files[file] ? `${this.files[file]}\n${content}` : content;
+        this.files[file] = append && this.files[file] ? `${this.files[file].replace(/\n$/, '')}\n${content}` : content;
         return { lines: [{ cls: 'term-ok', text: `"${content}" → ${file} ga yozildi` }] };
       }
 
@@ -342,7 +490,10 @@
           if (this.staged.size === 0 && !isMerge && !args.includes('--allow-empty')) {
             return { lines: [{ cls: 'term-warn', text: 'Hech narsa stage qilinmagan. Avval "git add ." qiling.' }] };
           }
-          if (this.op && this.op.type === 'rebase') this.op.remote = false; // --continue emas, foydalanuvchining o‘z commiti
+          if (this.op && this.op.type === 'rebase') {
+            this.op.remote = false; // --continue emas, foydalanuvchining o‘z commiti
+            this.op.author = null;
+          }
           return { lines: [this.commitStaged(msg)] };
         }
 
@@ -709,20 +860,15 @@
           if (!shown) return { lines: [{ cls: 'term-err', text: `fatal: ambiguous argument '${range}': unknown revision` }] };
           if (!shown.length) return { lines: [{ cls: 'term-muted', text: `(${range} oralig‘ida commit yo‘q)` }] };
           const rev = [...shown].reverse();
-          const lines = rev.map(c => {
-            const refs = Object.entries(this.branches)
-              .filter(([, cid]) => cid === c.id)
-              .map(([b]) => (b === this.head && !this.detached ? `HEAD -> ${b}` : b));
-            const tagRefs = Object.entries(this.tags)
-              .filter(([, cid]) => cid === c.id)
-              .map(([t]) => `tag: ${t}`);
-            const remoteRefs = Object.keys(this.tracking).filter(r => this.tracking[r] === c.id);
-            const allRefs = [...refs, ...tagRefs, ...remoteRefs];
-            const refStr = allRefs.length ? ` (${allRefs.join(', ')})` : '';
-            return { cls: '', text: `* ${c.id}${refStr} ${c.message}` };
-          });
+          const lines = rev.map(c => ({ cls: '', text: `* ${c.id}${this.refLabel(c.id)} ${c.message}` }));
           return { lines };
         }
+
+        case 'show':
+          return { lines: this.showCommand(args.slice(1)) };
+
+        case 'blame':
+          return { lines: this.blameCommand(args.slice(1)) };
 
         case 'reflog': {
           return {
@@ -736,6 +882,237 @@
         default:
           return { lines: [{ cls: 'term-err', text: `Simulyatorda "${sub}" buyrug‘i hali qo‘llab-quvvatlanmaydi. "help" yozing.` }] };
       }
+    }
+
+    // ---------- git show va git blame (faqat o‘qiydi) ----------
+
+    // git log va git show dagi " (HEAD -> main, tag: v1, origin/main)"
+    refLabel(id) {
+      const refs = [
+        ...Object.keys(this.branches).filter(b => this.branches[b] === id).map(b => (b === this.head && !this.detached ? `HEAD -> ${b}` : b)),
+        ...Object.keys(this.tags).filter(t => this.tags[t] === id).map(t => `tag: ${t}`),
+        ...Object.keys(this.tracking).filter(r => this.tracking[r] === id)
+      ];
+      return refs.length ? ` (${refs.join(', ')})` : '';
+    }
+
+    ambiguousError(arg) {
+      return [
+        `fatal: ambiguous argument '${arg}': unknown revision or path not in the working tree.`,
+        "Use '--' to separate paths from revisions, like this:",
+        "'git <command> [<revision>...] -- [<file>...]'"
+      ].map(text => ({ cls: 'term-err', text }));
+    }
+
+    unsupportedOption(command, option) {
+      return [{ cls: 'term-err', text: `error: simulyatorda "git ${command} ${option}" opsiyasi qo‘llab-quvvatlanmaydi.` }];
+    }
+
+    showCommand(args) {
+      const formats = new Set();
+      let oneline = false;
+      const objects = []; // { commit } yoki { rev, path }
+      const paths = [];
+      let onlyPaths = false;
+      for (const arg of args) {
+        if (onlyPaths) paths.push(arg);
+        else if (arg === '--') onlyPaths = true;
+        else if (arg === '--oneline') oneline = true;
+        else if (arg === '-s' || arg === '--no-patch') { formats.clear(); formats.add('none'); }
+        else if (arg === '--stat' || arg === '--name-only') formats.add(arg);
+        else if (arg.startsWith('-')) return this.unsupportedOption('show', arg);
+        else if (arg.includes(':')) {
+          const at = arg.indexOf(':');
+          if (!at) return [{ cls: 'term-err', text: `error: simulyatorda "git show ${arg}" (index dan o‘qish) qo‘llab-quvvatlanmaydi.` }];
+          objects.push({ rev: arg.slice(0, at), path: arg.slice(at + 1) });
+        } else if (arg.includes('..')) {
+          return [{ cls: 'term-err', text: `error: simulyatorda "git show ${arg}" oraliq (range) qo‘llab-quvvatlanmaydi.` }];
+        } else {
+          const commit = paths.length ? null : this.resolveRev(arg);
+          if (commit) objects.push({ commit });
+          else if (Object.hasOwn(this.files, arg)) paths.push(arg);
+          else return this.ambiguousError(arg);
+        }
+      }
+      if (!objects.length) objects.push({ commit: this.resolveRev('HEAD') });
+
+      const lines = [];
+      const seen = new Set();
+      for (const { commit, rev, path } of objects) {
+        let block;
+        if (commit) {
+          if (seen.has(commit.id)) continue;
+          seen.add(commit.id);
+          block = this.showCommit(commit, formats, oneline, paths);
+        } else {
+          block = this.showObject(rev, path);
+        }
+        if (block.length && lines.length && commit && !oneline) lines.push({ cls: '', text: '' });
+        lines.push(...block);
+      }
+      return lines;
+    }
+
+    // git show <rev>:<fayl>
+    showObject(rev, path) {
+      const commit = this.resolveRev(rev);
+      if (!commit) return [{ cls: 'term-err', text: `fatal: invalid object name '${rev}'.` }];
+      if (!path) return [`tree ${rev}:`, '', ...Object.keys(commit.snapshot).sort()].map(text => ({ cls: '', text }));
+      if (Object.hasOwn(commit.snapshot, path)) return splitLines(commit.snapshot[path]).map(text => ({ cls: '', text }));
+      const reason = Object.hasOwn(this.files, path) ? 'exists on disk, but not in' : 'does not exist in';
+      return [{ cls: 'term-err', text: `fatal: path '${path}' ${reason} '${rev}'` }];
+    }
+
+    showCommit(commit, formats, oneline, paths) {
+      const snaps = commit.parents.length ? commit.parents.map((_, i) => this.getParent(commit, i + 1).snapshot) : [{}];
+      const isMerge = commit.parents.length > 1;
+      const wanted = f => !paths.length || paths.includes(f);
+      const changed = this.changedFiles(snaps[0], commit.snapshot).filter(wanted).sort();
+      // Merge da git faqat barcha parentlardan farq qiladigan fayllarni ko‘rsatadi
+      const combined = changed.filter(f => snaps.every(s => fileIn(s, f) !== fileIn(commit.snapshot, f)));
+      if (paths.length && !(isMerge ? combined : changed).length) return [];
+
+      let body = [];
+      if (formats.has('--name-only')) {
+        body = (isMerge ? combined : changed).map(text => ({ cls: '', text }));
+      } else if (formats.has('--stat')) {
+        body = diffStat(snaps[0], commit.snapshot, changed);
+      } else if (!formats.has('none')) {
+        body = (isMerge ? combined : changed).flatMap(f => [
+          ...fileDiff(f, fileIn(snaps[0], f), fileIn(commit.snapshot, f), isMerge ? `diff --cc ${f}` : undefined),
+          ...(isMerge ? [{ cls: 'term-muted', text: '(Simulyator: merge diffi faqat birinchi parentga nisbatan ko‘rsatildi.)' }] : [])
+        ]);
+      }
+
+      const head = oneline
+        ? [{ cls: 'term-warn', text: `${commit.id}${this.refLabel(commit.id)} ${commit.message}` }]
+        : [
+            { cls: 'term-warn', text: `commit ${commit.id}${this.refLabel(commit.id)}` },
+            ...(isMerge ? [{ cls: '', text: `Merge: ${commit.parents.join(' ')}` }] : []),
+            { cls: '', text: `Author: ${commit.author} <${EMAILS[commit.author]}>` },
+            { cls: '', text: `Date:   ${commit.time}` },
+            { cls: '', text: '' },
+            ...commit.message.split('\n').map(text => ({ cls: '', text: `    ${text}` }))
+          ];
+      const gap = !formats.has('none') && (isMerge || (!oneline && body.length));
+      return [...head, ...(gap ? [{ cls: '', text: '' }] : []), ...body];
+    }
+
+    // Har bir qator qaysi commitda paydo bo‘lgani. Parentda o‘zgarmagan qator o‘sha parentga o‘tkaziladi
+    blameOrigins(text, sources, self, ignoreSpace) {
+      const lines = splitLines(text);
+      const same = sources.find(s => s.text === text);
+      if (same) return same.origins;
+      const origins = new Array(lines.length).fill(null);
+      for (const source of sources) {
+        const old = splitLines(source.text);
+        const { ca, cb } = diffLines(old, lines, ignoreSpace);
+        for (let i = 0, j = 0; j < lines.length; j++) {
+          if (cb[j]) continue;
+          while (ca[i]) i++;
+          origins[j] = origins[j] || source.origins[i];
+          i++;
+        }
+      }
+      return origins.map(o => o || self);
+    }
+
+    // parents dagi fayl mazmuni va qatorlar tarixi (this.commits da parent har doim boladan oldin turadi)
+    blameSources(file, parentIds, ignoreSpace) {
+      const needed = new Set(parentIds.flatMap(id => [...this.ancestors(id)]));
+      const done = new Map();
+      const sourcesOf = ids => ids.map(id => done.get(id)).filter(Boolean);
+      for (const c of this.commits) {
+        if (!needed.has(c.id) || !Object.hasOwn(c.snapshot, file)) continue;
+        const text = c.snapshot[file];
+        done.set(c.id, { text, origins: this.blameOrigins(text, sourcesOf(c.parents), c, ignoreSpace) });
+      }
+      return sourcesOf(parentIds);
+    }
+
+    blameCommand(args) {
+      const usage = [{ cls: 'term-err', text: 'usage: git blame [<options>] [<rev-opts>] [<rev>] [--] <file>' }];
+      const names = [];
+      let dashes = -1;
+      let range = null;
+      let ignoreSpace = false;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (dashes >= 0) names.push(arg);
+        else if (arg === '--') dashes = names.length;
+        else if (arg === '-w') ignoreSpace = true;
+        else if (arg.startsWith('-L')) {
+          if (range !== null) return [{ cls: 'term-err', text: 'error: simulyatorda faqat bitta -L yozish mumkin.' }];
+          range = arg.length > 2 ? arg.slice(2) : args[++i] ?? '';
+        } else if (arg.startsWith('-')) return this.unsupportedOption('blame', arg);
+        else names.push(arg);
+      }
+      if (!names.length || names.length > 2 || (dashes >= 0 && (dashes > 1 || names.length !== dashes + 1))) return usage;
+      let [rev, file] = names.length === 2 ? names : [null, names[0]];
+      // git "blame <fayl> <rev>" tartibini ham qabul qiladi
+      if (rev && dashes < 0 && !this.resolveRev(rev) && this.resolveRev(file)) [rev, file] = [file, rev];
+
+      let text;
+      let origins;
+      if (rev) {
+        const commit = this.resolveRev(rev);
+        if (!commit) return [{ cls: 'term-err', text: `fatal: bad revision '${rev}'` }];
+        if (!Object.hasOwn(commit.snapshot, file)) return [{ cls: 'term-err', text: `fatal: no such path ${file} in ${rev}` }];
+        text = commit.snapshot[file];
+        [{ origins }] = this.blameSources(file, [commit.id], ignoreSpace);
+      } else {
+        const tracked = Object.hasOwn(this.committedFiles, file) || this.staged.has(file) || Boolean(this.op && this.op.conflicts.has(file));
+        if (!tracked) return [{ cls: 'term-err', text: `fatal: no such path '${file}' in HEAD` }];
+        if (!Object.hasOwn(this.files, file)) return [{ cls: 'term-err', text: `fatal: Cannot lstat '${file}': No such file or directory` }];
+        text = this.files[file];
+        // Merge to‘xtab turganda ishchi fayl ikkala tomonning ham davomi
+        const parents = this.op && this.op.type === 'merge' ? this.op.parents : [this.getHeadCommitId()];
+        origins = this.blameOrigins(text, this.blameSources(file, parents, ignoreSpace), 'worktree', ignoreSpace);
+      }
+
+      const lines = splitLines(text);
+      let [from, to] = [1, lines.length];
+      if (range !== null) {
+        const [, start, comma, end] = range.match(/^(\d*)(,([+-]?\d+)?)?$/) || [];
+        if (start === undefined || (!start && !comma)) {
+          return [
+            { cls: 'term-err', text: `error: simulyatorda -L faqat qator raqamlarini qabul qiladi: '${range}'` },
+            ...usage
+          ];
+        }
+        const zero = [start, end].find(v => v !== undefined && v !== '' && !/^[+-]/.test(v) && Number(v) === 0);
+        if (zero !== undefined) return [{ cls: 'term-err', text: `fatal: -L invalid line number: ${zero}` }];
+        from = start ? Number(start) : 1;
+        if (end !== undefined) {
+          if (/^[+-]/.test(end)) {
+            if (Number(end) === 0) return [{ cls: 'term-err', text: 'fatal: -L invalid empty range' }];
+            if (end[0] === '+') to = from + Number(end) - 1;
+            else [from, to] = [Math.max(from + Number(end) + 1, 1), from];
+          } else {
+            [from, to] = [Math.min(from, Number(end)), Math.max(from, Number(end))];
+            if (!start) from = 1;
+          }
+        }
+        if (from > lines.length) {
+          return [{ cls: 'term-err', text: `fatal: file ${file} has only ${lines.length} line${lines.length === 1 ? '' : 's'}` }];
+        }
+        to = Math.min(to, lines.length);
+      }
+
+      const time = now();
+      const rows = lines.slice(from - 1, to).map((line, i) => {
+        const c = origins[from - 1 + i];
+        // Git kabi: boshlang‘ich commit "^" bilan belgilanadi, ustunlar bir xil kenglikda qoladi
+        return c === 'worktree'
+          ? { hash: '00000000', author: 'Not Committed Yet', time, line, cls: 'term-warn' }
+          : { hash: c.parents.length ? `${c.id} ` : `^${c.id}`, author: c.author, time: c.time, line, cls: '' };
+      });
+      const width = Math.max(0, ...rows.map(r => r.author.length));
+      const digits = String(to).length;
+      return rows.map((r, i) => ({
+        cls: r.cls,
+        text: `${r.hash} (${r.author.padEnd(width)} ${r.time} ${String(from + i).padStart(digits)}) ${r.line}`
+      }));
     }
 
     // ---------- Commit grafi bo‘ylab yurish ----------
@@ -947,6 +1324,7 @@
 
     // Commit yaratadi, HEAD ni suradi va fayllarni moslaydi.
     // remote: hamkasb commiti yoki pull yaratgan merge (missiyalar uni foydalanuvchi ishi deb hisoblamaydi)
+    // author: rebase va cherry-pick asl muallifni saqlaydi (op.author), qolgan hammasi foydalanuvchiniki
     addCommit(message, parents, snapshot, remote = Boolean(this.op && this.op.remote)) {
       const rebasing = this.op && this.op.type === 'rebase' ? this.op : null;
       const branch = (rebasing && rebasing.branch) || (this.detached ? 'detached' : this.head);
@@ -959,6 +1337,7 @@
         lane: rebasing ? rebasing.lane : this.computeLane(branch),
         snapshot: { ...snapshot },
         time: now(),
+        author: (this.op && this.op.author) || 'Siz',
         ...(remote && { remote })
       });
       this.moveTree(snapshot);
@@ -979,6 +1358,7 @@
       if (type === 'merge' || type === 'revert') this.op = null;
       if (type === 'rebase' || type === 'cherry-pick') this.op.message = null;
       if (type === 'rebase') this.op.remote = false;
+      if (this.op) this.op.author = null;
       if (type === 'cherry-pick' && !this.op.todo.length) this.op = null;
       this.reflog.unshift({ head: id, action: `commit${type ? ` (${type})` : ''}: ${message}` });
       return { cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` };
@@ -1379,6 +1759,7 @@
           lane: branch === 'main' ? 0 : 1,
           snapshot: { ...(parent && parent.snapshot), ...files },
           time: now(),
+          author: 'Hamkasb',
           remote: true
         });
         return commits[commits.length - 1];
@@ -1515,6 +1896,7 @@
         lane: branch === server.head ? 0 : 1,
         snapshot: { ...snapshot, [file]: text },
         time: now(),
+        author: 'Hamkasb',
         remote: true // foydalanuvchi emas, hamkasb yozgan
       });
       branches[branch] = id;
@@ -2371,6 +2753,7 @@
           return f in ours || this.files[f] !== res.snapshot[f];
         });
         op.message = null;
+        op.author = null;
         if (dirty.length) {
           if (!op.started) this.op = null; // hali hech narsa qo‘llanmagan
           return [...lines, ...this.overwriteError('cherry-pick', dirty)];
@@ -2379,7 +2762,10 @@
         changed.forEach(f => op.written.set(f, res.snapshot[f]));
         res.conflicts.forEach(({ file }) => op.conflicted.add(file));
         op.todo.shift();
-        if (!op.noCommit) op.message = op.addOrigin ? `${c.message} (cherry picked from commit ${c.id})` : c.message;
+        if (!op.noCommit) {
+          op.message = op.addOrigin ? `${c.message} (cherry picked from commit ${c.id})` : c.message;
+          op.author = c.author;
+        }
         if (res.conflicts.length) return [...lines, ...this.pauseOnConflict(res)];
 
         if (!changed.length) {
@@ -2422,10 +2808,12 @@
         if (dirty.length) {
           op.message = null; // hali hech qaysi commit qo‘llanmayapti
           op.remote = false;
+          op.author = null;
           return [...lines, ...this.overwriteError('rebase', dirty)];
         }
         op.todo.shift();
         op.remote = Boolean(c.remote);
+        op.author = c.author;
         op.message = c.message.endsWith(' (rebased)') ? c.message : `${c.message} (rebased)`;
         if (res.conflicts.length) return [...lines, ...this.pauseOnConflict(res)];
 

@@ -598,7 +598,7 @@
       </div>
 
       <div class="quick-cmds">
-        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git remote -v', 'git clone https://github.com/jamoa/blog.git', 'git log', 'git reflog', 'help']
+        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git remote -v', 'git clone https://github.com/jamoa/blog.git', 'git log', 'git show', 'git blame README.md', 'git reflog', 'help']
           .map(cmd => `<button class="quick-cmd-chip" data-quick-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button>`).join('')}
       </div>
 
@@ -688,7 +688,7 @@
     function updatePlaygroundUI() {
       const out = document.getElementById('termOutput');
       if (!out) return;
-      out.innerHTML = termLog.map(l => `<div class="term-line ${l.cls || ''}">${escapeHtml(l.key ? t(l.key) : l.text)}</div>`).join('');
+      out.innerHTML = termLog.map(l => `<div class="term-line ${l.cls || ''}">${escapeHtml(l.key ? t(l.key) : l.text) || '<br>'}</div>`).join('');
       out.scrollTop = out.scrollHeight;
 
       const prompt = document.getElementById('termPrompt');
