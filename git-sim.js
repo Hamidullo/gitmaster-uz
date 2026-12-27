@@ -259,6 +259,335 @@
     return rules;
   }
 
+  // ---------- git grep namunalari ----------
+  // RegExp emas, NFA: exec sinxron, "(a+)+$" kabi namuna brauzerni qotirib qo‘ymasligi kerak.
+  // Ish hajmi matn uzunligi × namuna uzunligidan oshmaydi, ustiga umumiy limit bor.
+
+  const REGEX_SIZE = 2000; // NFA instruksiyalari
+  const REGEX_STEPS = 1e7; // bitta buyruq uchun qadamlar
+  const REGEX_DEPTH = 200; // ichma-ich qavslar
+
+  const isWordChar = c => c !== undefined && /^[A-Za-z0-9_]$/.test(c);
+  const spaceRe = /[ \t\n\r\f\v]/;
+  const charClasses = {
+    alpha: /\p{L}/u, digit: /[0-9]/, alnum: /[\p{L}0-9]/u, upper: /\p{Lu}/u, lower: /\p{Ll}/u, space: spaceRe,
+    blank: /[ \t]/, punct: /[!-/:-@[-`{-~]/, cntrl: /[\x00-\x1f\x7f]/, print: /[^\x00-\x1f\x7f]/,
+    graph: /[^\x00-\x20\x7f]/, xdigit: /[0-9A-Fa-f]/
+  };
+  const atWordStart = (s, i, from) => isWordChar(s[i]) && !(i > from && isWordChar(s[i - 1]));
+  const atWordEnd = (s, i, from) => !isWordChar(s[i]) && i > from && isWordChar(s[i - 1]);
+  const atBoundary = (s, i, from) => atWordStart(s, i, from) || atWordEnd(s, i, from);
+  const assertions = {
+    '^': (s, i, from) => i === 0 && from === 0,
+    $: (s, i) => i === s.length,
+    b: atBoundary,
+    B: (s, i, from) => !atBoundary(s, i, from),
+    '<': atWordStart,
+    '>': atWordEnd,
+    '`': (s, i, from) => i === from,
+    "'": (s, i) => i === s.length
+  };
+  const shorthands = { w: isWordChar, s: c => spaceRe.test(c), d: c => /[0-9]/.test(c) };
+
+  // Qimmat ish shu yerda hisoblanadi; limitdan oshsa buyruq to‘xtaydi
+  const charge = (budget, steps) => {
+    budget.steps -= steps;
+    if (budget.steps < 0) throw { tooBig: true };
+  };
+
+  // type: 'F' (oddiy matn), 'G' (BRE), 'E' (ERE), 'P' (Perl). Natija — NFA dasturi.
+  // Xato: { error } (git matni) yoki { unsupported }
+  function compilePattern(pattern, type, icase, budget) {
+    const src = Array.from(pattern);
+    if (src.length > REGEX_SIZE) throw { tooBig: true };
+    const perl = type === 'P';
+    const bre = type === 'G';
+    let at = 0;
+    let groups = 0;
+    const error = message => { throw { error: message }; };
+    const unsupported = what => { throw { unsupported: what }; };
+    const preceding = () => error(perl ? 'quantifier does not follow a repeatable item' : 'Invalid preceding regular expression');
+    const variants = c => (icase ? [c, c.toLowerCase(), c.toUpperCase()] : [c]);
+    // Har belgi uchun javob bir marta hisoblanadi: -i va uzun [...] qimmat
+    const cached = (test, cost) => {
+      const known = new Map();
+      return c => {
+        if (!known.has(c)) {
+          charge(budget, cost);
+          known.set(c, test(c));
+        }
+        return known.get(c);
+      };
+    };
+    const literal = x => ({ c: icase ? cached(c => variants(c).some(v => variants(x).includes(v)), 10) : c => c === x });
+    // BRE da "\(", "\|" — operator, ERE va Perl da "(", "|"
+    const operator = ch => (bre ? src[at] === '\\' && src[at + 1] === ch : src[at] === ch);
+    const eat = ch => operator(ch) && Boolean((at += bre ? 2 : 1));
+
+    function escapeSet(ch) {
+      const test = shorthands[ch.toLowerCase()];
+      if (!test || (ch.toLowerCase() === 'd' && !perl)) return null;
+      return ch === ch.toLowerCase() ? test : c => !test(c);
+    }
+
+    function bracket() {
+      const negate = src[at] === '^';
+      if (negate) at++;
+      if (at >= src.length) error(perl ? 'missing terminating ] for character class' : 'Invalid regular expression');
+      const tests = [];
+      const exact = []; // Perl da -i [[:upper:]] ga ta’sir qilmaydi
+      const one = () => {
+        let c = src[at++];
+        if (c === '[' && (src[at] === '.' || src[at] === '=') && src[at + 2] === src[at] && src[at + 3] === ']') {
+          c = src[at + 1];
+          at += 4;
+        } else if (c === '\\' && perl) {
+          if (at >= src.length) error('\\ at end of pattern');
+          c = src[at++];
+          if (escapeSet(c)) return escapeSet(c);
+          if (/[A-Za-z0-9]/.test(c)) unsupported(`\\${c}`);
+        }
+        return c;
+      };
+      for (let first = true; ; first = false) {
+        if (at >= src.length) error(perl ? 'missing terminating ] for character class' : 'Unmatched [ or [^');
+        if (src[at] === ']' && !first) break;
+        if (src[at] === '[') charge(budget, src.length - at);
+        const rest = src[at] === '[' && ':.='.includes(src[at + 1] || ' ') ? src.slice(at).join('') : '';
+        if (!perl && rest && rest.indexOf(`${rest[1]}]`, 2) < 0) error('Unmatched [ or [^');
+        const named = /^\[:([^\]]*):\]/.exec(rest);
+        if (named) {
+          const re = charClasses[named[1]] || error(perl ? 'unknown POSIX class name' : 'Invalid character class name');
+          (perl ? exact : tests).push(c => re.test(c));
+          at += named[0].length;
+          continue;
+        }
+        const lo = one();
+        if (typeof lo === 'function') {
+          tests.push(lo);
+        } else if (src[at] === '-' && at + 1 < src.length && src[at + 1] !== ']') {
+          at++;
+          const hi = one();
+          if (typeof hi !== 'string' || hi.codePointAt(0) < lo.codePointAt(0)) error(perl ? 'range out of order in character class' : 'Invalid range end');
+          tests.push(c => c.codePointAt(0) >= lo.codePointAt(0) && c.codePointAt(0) <= hi.codePointAt(0));
+        } else {
+          tests.push(c => c === lo);
+        }
+      }
+      at++;
+      const inside = c => variants(c).some(v => tests.some(test => test(v))) || exact.some(test => test(c));
+      return { c: cached(c => inside(c) !== negate, 10 + tests.length) };
+    }
+
+    function atom(first) {
+      if (eat('(')) {
+        if (perl && src[at] === '*') unsupported('(*...)');
+        if (perl && src[at] === '?') {
+          if (src[at + 1] !== ':') unsupported('(?...)');
+          at += 2;
+        }
+        const node = alternation();
+        if (!eat(')')) error(perl ? 'missing closing parenthesis' : 'Unmatched ( or \\(');
+        groups++;
+        return node;
+      }
+      const ch = src[at++];
+      if (bre && first && ch === '*') return literal('*'); // boshidagi "*" — oddiy belgi, keyin takrorlanishi mumkin
+      if (ch === '.') return { c: () => true };
+      if (ch === '[') {
+        if (perl && /^:[^\]\[]*:\]/.test(src.slice(at).join(''))) error('POSIX named classes are supported only within a class');
+        return bracket();
+      }
+      // BRE da "^" faqat boshida, "$" faqat oxirida langar
+      // BRE da "^^" va "\<^" ning ikkinchisi oddiy belgi
+      if (ch === '^' && (!bre || at === 1 || (first && src[at - 3] === '\\' && '(|'.includes(src[at - 2])))) return { a: assertions['^'] };
+      if (ch === '$' && (!bre || at === src.length || (src[at] === '\\' && (src[at + 1] === ')' || src[at + 1] === '|')))) return { a: assertions.$ };
+      if (ch !== '\\') {
+        if (!bre && (ch === '*' || ch === '+' || ch === '?' || (ch === '{' && (!perl || interval())))) preceding();
+        return literal(ch);
+      }
+      if (at >= src.length) error(perl ? '\\ at end of pattern' : 'Trailing backslash');
+      const next = src[at++];
+      if (/[1-9]/.test(next)) {
+        if (!perl && Number(next) > groups) error('Invalid back reference');
+        unsupported(`\\${next}`);
+      }
+      const test = escapeSet(next);
+      if (test) return { c: test };
+      if (perl ? next === 'b' || next === 'B' : 'bB<>`\''.includes(next)) return { a: assertions[next] };
+      if (perl && /[A-Za-z0-9]/.test(next)) {
+        if ('AzZGQEKRXNpPhHvVx0cgkoutnrfae'.includes(next)) unsupported(`\\${next}`);
+        error('unrecognized character follows \\');
+      }
+      if (bre && next === '{' && first) preceding();
+      return literal(next);
+    }
+
+    // {n}, {n,}, {n,m}, {,m}. Perl da boshqa ko‘rinish — oddiy "{"
+    function interval() {
+      const close = bre ? '\\}' : '}';
+      charge(budget, src.length - at);
+      const rest = src.slice(at).join('');
+      const found = /^(\d*)(,?)(\d*)/.exec(rest);
+      if (!rest.startsWith(close, found[0].length) || !(found[1] || found[3])) {
+        if (perl) return null;
+        // ekranlangan "\}" (ERE) yopuvchi hisoblanmaydi
+        error(rest.replace(bre ? /\\\\/g : /\\./g, '').includes(close) ? 'Invalid content of \\{\\}' : 'Unmatched \\{');
+      }
+      at += found[0].length + close.length;
+      const min = Number(found[1]);
+      const max = found[2] ? (found[3] ? Number(found[3]) : Infinity) : min;
+      if (min > max) error(perl ? 'numbers out of order in {} quantifier' : 'Invalid content of \\{\\}');
+      if (min > 32767 || (max !== Infinity && max > 32767)) error(perl ? 'number too big in {} quantifier' : 'Invalid content of \\{\\}');
+      return [min, max];
+    }
+
+    function piece(first) {
+      let node = atom(first);
+      const anchor = Boolean(node.a);
+      // BRE da langar ("^", "\<") takrorlanmaydi: undan keyingi "*", "\+", "\?" — oddiy belgi, "\{" esa xato
+      if (bre && anchor) {
+        if (operator('{')) preceding();
+        return node;
+      }
+      let last = '';
+      for (;;) {
+        const start = at;
+        let range = null;
+        let kind = '';
+        if (src[at] === '*') { at++; range = [0, Infinity]; kind = '*'; }
+        else if (eat('+')) range = [1, Infinity];
+        else if (eat('?')) range = [0, 1];
+        else if (eat('{')) { if (anchor && !perl) preceding(); range = interval(); kind = '*'; }
+        if (!range) { at = start; return node; }
+        if (anchor) preceding();
+        if ((bre && kind && last) || (perl && last)) preceding();
+        let greedy = true;
+        if (perl && src[at] === '?') { at++; greedy = false; }
+        if (perl && src[at] === '+') unsupported('++');
+        node = { rep: node, range, greedy };
+        last = kind || '+';
+      }
+    }
+
+    function sequence() {
+      const items = [];
+      let first = true;
+      while (at < src.length && !operator('|') && !(operator(')') && (depth > 0 || bre || perl))) {
+        const item = piece(first);
+        items.push(item);
+        first = bre && Boolean(item.a);
+      }
+      return { cat: items };
+    }
+
+    let depth = -1;
+    function alternation() {
+      if (++depth > REGEX_DEPTH) throw { tooBig: true };
+      const branches = [sequence()];
+      while (eat('|')) branches.push(sequence());
+      depth--;
+      return branches.length === 1 ? branches[0] : { alt: branches };
+    }
+
+    let tree;
+    if (type === 'F') {
+      tree = { cat: src.map(literal) };
+    } else {
+      if (perl && pattern.startsWith('(?i)')) { at = 4; icase = true; }
+      if (pattern === '[') error(perl ? 'missing terminating ] for character class' : 'Invalid regular expression');
+      tree = alternation();
+      if (at < src.length) error(perl ? 'unmatched closing parenthesis' : 'Unmatched ( or \\(');
+    }
+
+    const prog = [];
+    const push = ins => {
+      if (prog.length >= REGEX_SIZE) throw { tooBig: true };
+      prog.push(ins);
+      return ins;
+    };
+    // Bo‘sh guruh instruksiya bermaydi, "(((){30000}){30000}){30000}" ni shu sanoq to‘xtatadi
+    let work = 0;
+    const emit = node => {
+      if (++work > REGEX_SIZE * 10) throw { tooBig: true };
+      charge(budget, 1);
+      if (node.c) push({ c: node.c });
+      else if (node.a) push({ a: node.a });
+      else if (node.cat) node.cat.forEach(emit);
+      else if (node.alt) {
+        const ends = node.alt.map((branch, i) => {
+          const split = i < node.alt.length - 1 && push({ x: prog.length + 1 });
+          emit(branch);
+          if (!split) return null;
+          const jump = push({});
+          split.y = prog.length;
+          return jump;
+        });
+        ends.forEach(jump => { if (jump) jump.to = prog.length; });
+      } else {
+        const [min, max] = node.range;
+        for (let i = 0; i < min; i++) emit(node.rep);
+        const optional = () => {
+          const split = push({});
+          const body = prog.length;
+          emit(node.rep);
+          return end => Object.assign(split, node.greedy ? { x: body, y: end } : { x: end, y: body });
+        };
+        if (max === Infinity) {
+          const loop = prog.length;
+          const close = optional();
+          push({ to: loop });
+          close(prog.length);
+        } else {
+          Array.from({ length: max - min }, optional).forEach(close => close(prog.length));
+        }
+      }
+    };
+    emit(tree);
+    push({ match: true });
+    prog.seen = new Int32Array(prog.length); // findMatch har chaqirilganda qayta ajratilmasin
+    prog.gen = 0;
+    return prog;
+  }
+
+  // s[from..] ichidagi birinchi moslik: [boshi, oxiri] yoki null. POSIX — eng chap va eng uzun,
+  // Perl — eng chap va birinchi ustuvor variant. budget.steps — qolgan qadamlar
+  function findMatch(prog, s, from, longest, budget) {
+    const { seen } = prog;
+    let gen = ++prog.gen;
+    let list = [];
+    let best = null;
+    const add = (into, pc, start, pos) => {
+      if (seen[pc] === gen) return;
+      seen[pc] = gen;
+      charge(budget, 1);
+      const ins = prog[pc];
+      if (ins.x !== undefined) { add(into, ins.x, start, pos); add(into, ins.y, start, pos); }
+      else if (ins.to !== undefined) add(into, ins.to, start, pos);
+      else if (ins.a) { if (ins.a(s, pos, from)) add(into, pc + 1, start, pos); }
+      else into.push(pc, start);
+    };
+    for (let pos = from; pos <= s.length; pos++) {
+      charge(budget, 1);
+      if (!best) add(list, 0, pos, pos);
+      else if (!list.length) break;
+      const next = [];
+      gen = ++prog.gen;
+      for (let i = 0; i < list.length; i += 2) {
+        const ins = prog[list[i]];
+        const start = list[i + 1];
+        if (ins.match) {
+          if (!longest) { best = [start, pos]; break; }
+          if (!best || start < best[0] || (start === best[0] && pos > best[1])) best = [start, pos];
+        } else if (pos < s.length && !(longest && best && start > best[0]) && ins.c(s[pos])) {
+          add(next, list[i] + 1, start, pos + 1);
+        }
+      }
+      list = next;
+    }
+    return best;
+  }
+
   class GitSimulator {
     constructor() {
       this.reset();
@@ -430,6 +759,7 @@
             { cls: 'term-muted', text: '  git log [--oneline] [A..B] — tarixni ko‘rish' },
             { cls: 'term-muted', text: '  git show [--stat|--name-only|--oneline|-s] [rev|rev:fayl] [-- fayl] — commitni ko‘rish' },
             { cls: 'term-muted', text: '  git blame [-L a,b] [-w] [rev] <fayl> — har bir qatorni kim va qaysi commitda yozgan' },
+            { cls: 'term-muted', text: '  git grep [-n|-i|-w|-l|-c] <namuna> [rev] [-- fayl] — fayllar ichidan qidirish' },
             { cls: 'term-muted', text: '  git reflog                 — HEAD tarixini ko‘rish' },
             { cls: 'term-muted', text: '  clear                      — terminalni tozalash' }
           ]
@@ -1124,6 +1454,9 @@
         case 'blame':
           return { lines: this.blameCommand(args.slice(1)) };
 
+        case 'grep': // bo‘sh namuna ("") yo‘qolmasligi uchun qayta ajratiladi
+          return this.grepCommand(this.tokenize(input.slice(3).trim(), true).slice(1));
+
         case 'reflog': {
           return {
             lines: this.reflog.map((r, i) => ({
@@ -1375,6 +1708,309 @@
         cls: r.cls,
         text: `${r.hash} (${r.author.padEnd(width)} ${r.time} ${String(from + i).padStart(digits)}) ${r.line}`
       }));
+    }
+
+    // ---------- git grep (faqat o‘qiydi) ----------
+
+    // Natija: { lines, code }. code — haqiqiy git ning chiqish kodi (0 topildi, 1 topilmadi)
+    grepCommand(args) {
+      const fail = (text, code = 128) => ({ code, lines: [{ cls: 'term-err', text }] });
+      const fatal = text => fail(`fatal: ${text}`);
+      const unsupported = option => ({ code: 129, lines: this.unsupportedOption('grep', option) });
+      const flags = {
+        n: 'number', i: 'icase', w: 'word', v: 'invert', c: 'count', l: 'list', L: 'without', o: 'only', h: 'noName', H: 'name',
+        q: 'quiet', F: 'F', G: 'G', E: 'E', P: 'P', a: null, I: null, r: null
+      };
+      const long = {
+        'line-number': 'n', 'ignore-case': 'i', 'word-regexp': 'w', 'invert-match': 'v', count: 'c', 'files-with-matches': 'l',
+        'name-only': 'l', 'files-without-match': 'L', 'only-matching': 'o', quiet: 'q', 'fixed-strings': 'F', 'basic-regexp': 'G',
+        'extended-regexp': 'E', 'perl-regexp': 'P', text: 'a', recursive: 'r', 'full-name': 'r'
+      };
+      const plain = {
+        '--heading': 'heading', '--break': 'break', '--column': 'column', '--cached': 'cached', '--untracked': 'untracked',
+        '--exclude-standard': 'exclude', '--no-exclude-standard': 'noExclude', '--recurse-submodules': 'recurse'
+      };
+      const valued = { '--after-context': 'A', '--before-context': 'B', '--context': 'C', '--max-count': 'm' };
+      const opts = {};
+      const patterns = [];
+      let before = 0;
+      let after = 0;
+      let max = -1;
+      let type = 'G';
+      let i = 0;
+
+      const set = key => {
+        if (['F', 'G', 'E', 'P'].includes(key)) type = key;
+        else if (key === 'name' || key === 'noName') opts.noName = key === 'noName';
+        else if (key) opts[key] = true;
+      };
+      const valueError = (option, value) => {
+        const name = `switch \`${option}'`;
+        if (value === undefined) return fail(`error: ${name} requires a value`, 129);
+        if (option === 'e') { patterns.push({ text: value, from: '-e option' }); return null; }
+        const number = /^[+-]?\d+$/.test(value) ? Number(value) : null;
+        if (option === 'C' && (number === null || number < 0)) return fail(`error: ${name} expects a numerical value`, 129);
+        if (option === 'm' && number === null) return fail(`error: ${name} expects an integer value with an optional k/m/g suffix`, 129);
+        if ((option === 'A' || option === 'B') && (number === null || number < 0)) {
+          return fail(`error: ${name} expects a non-negative integer value with an optional k/m/g suffix`, 129);
+        }
+        if (option === 'm') max = number;
+        if (option === 'A' || option === 'C') after = number;
+        if (option === 'B' || option === 'C') before = number;
+        return null;
+      };
+
+      for (; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === '--' || arg === '-' || !(arg.startsWith('-') || arg === '(' || arg === ')')) break;
+        const [, longName, , attached] = /^(--[^=]+)(=([^]*))?$/.exec(arg) || [];
+        if (Object.hasOwn(valued, longName ?? '')) {
+          const bad = valueError(valued[longName], attached ?? args[++i]);
+          if (bad) return bad;
+        } else if (Object.hasOwn(plain, arg)) {
+          opts[plain[arg]] = true;
+        } else if (arg.startsWith('--') && Object.hasOwn(long, arg.slice(2))) {
+          set(flags[long[arg.slice(2)]]);
+        } else if (arg === '--no-color' || /^--color(=(always|never|auto))?$/.test(arg)) {
+          continue;
+        } else if (!/^-[^-]/.test(arg)) {
+          return unsupported(arg);
+        } else {
+          for (let k = 1; k < arg.length; k++) {
+            const ch = arg[k];
+            const digits = /^\d+/.exec(arg.slice(k));
+            if (digits) {
+              before = after = Number(digits[0]);
+              k += digits[0].length - 1;
+            } else if ('eABCm'.includes(ch)) {
+              const bad = valueError(ch, arg.slice(k + 1) || args[++i]);
+              if (bad) return bad;
+              break;
+            } else if (Object.hasOwn(flags, ch)) {
+              set(flags[ch]);
+            } else {
+              return unsupported(`-${ch}`);
+            }
+          }
+        }
+      }
+
+      // -e bo‘lmasa, birinchi argument — namuna ("--" dan keyin ham)
+      let rest = args.slice(i);
+      if (!patterns.length) {
+        if (rest[0] === '--') rest = rest.slice(1);
+        if (rest.length) patterns.push({ text: rest[0], from: 'command line' });
+        rest = rest.slice(1);
+      }
+      if (!patterns.length) return fatal('no pattern given');
+
+      const budget = { steps: REGEX_STEPS };
+      const tooBig = () => fail('error: simulyatorda bu namuna juda murakkab (qidiruv juda uzoqqa cho‘ziladi). Soddaroq namuna yozing.');
+      // Qolganlari: <rev>... [--] <yo‘l>...
+      const dashed = rest.includes('--');
+      const revs = [];
+      let j = 0;
+      for (; j < rest.length && rest[j] !== '--'; j++) {
+        const arg = rest[j];
+        if (opts.untracked) {
+          if (dashed) return fatal('--no-index or --untracked cannot be used with revs');
+          break;
+        }
+        const commit = this.resolveRev(arg);
+        if (!commit) {
+          if (/^[^-].*(:|\^\{)/.test(arg) && this.resolveRev(arg.split(/:|\^\{/)[0])) return unsupported(arg);
+          if (dashed) return fatal(`unable to resolve revision: ${arg}`);
+          break;
+        }
+        if (!dashed && this.grepPathExists(arg)) {
+          return { code: 128, lines: this.ambiguousError(arg).map((l, n) => (n ? l : { ...l, text: `fatal: ambiguous argument '${arg}': both revision and filename` })) };
+        }
+        revs.push({ name: arg, commit });
+      }
+      if (rest[j] === '--') j++;
+      const paths = rest.slice(j);
+      if (!dashed) {
+        for (const [n, path] of paths.entries()) {
+          if (path.startsWith('-')) return fatal(`option '${path}' must come before non-option arguments`);
+          if (/[*?[]/.test(path) || this.grepPathExists(path)) continue;
+          if (n === 0 && !opts.untracked) return { code: 128, lines: this.ambiguousError(path) };
+          return { code: 128, lines: [`fatal: ${path}: no such path in the working tree.`, "Use 'git <command> -- <path>...' to specify paths that do not exist locally."].map(text => ({ cls: 'term-err', text })) };
+        }
+      }
+      // git namunani rev va yo‘llardan keyin tekshiradi; "-m0" da namunani tekshirmaydi ham
+      for (const pattern of max ? patterns : []) {
+        try {
+          pattern.prog = compilePattern(pattern.text, type, opts.icase, budget);
+        } catch (e) {
+          if (e.unsupported) return unsupported(`${e.unsupported} (namunada)`);
+          if (e.tooBig) return tooBig();
+          if (!e.error) throw e;
+          return fatal(`${pattern.from}, '${pattern.text}': ${e.error}`);
+        }
+      }
+
+      const magic = paths.find(p => p.startsWith(':'));
+      if (magic) return unsupported(magic);
+
+      if (!max) return { code: 1, lines: [{ cls: 'term-muted', text: '(mos qator topilmadi)' }] };
+      if (opts.cached && opts.untracked) return fatal("options '--untracked' and '--cached' cannot be used together");
+      if (opts.untracked && opts.recurse) return fatal('--untracked not supported with --recurse-submodules');
+      if (!opts.untracked && (opts.exclude || opts.noExclude)) return fatal('--[no-]exclude-standard cannot be used for tracked contents');
+      if (opts.cached && revs.length) return fatal('both --cached and trees are given');
+      if (opts.recurse && revs.length) return unsupported('--recurse-submodules <rev>');
+
+      const wanted = file => !paths.length || paths.some(p => matchPath(p, file));
+      // [chiqadigan nom, fayl yo‘li, matn]
+      const tracked = (repo, prefix) => repo.trackedFiles().flatMap(f => {
+        const index = repo.indexValue(f);
+        if (linkId(index) || linkId(repo.files[f])) {
+          return opts.recurse && repo.isPopulated(f) ? tracked(repo.submoduleView(f), `${prefix}${f}/`) : [];
+        }
+        const value = !opts.cached ? repo.files[f] : repo.op?.conflicts.has(f) ? undefined : index;
+        return value === undefined || !wanted(prefix + f) ? [] : [[prefix + f, value]];
+      });
+      const untracked = filter => {
+        const ignoredBy = opts.noExclude ? () => null : this.ignoreMatcher();
+        return Object.keys(this.files).filter(filter).sort()
+          .filter(f => !linkId(this.files[f]) && !ignoredBy(f) && wanted(f)).map(f => [f, this.files[f]]);
+      };
+      let sources;
+      if (revs.length) {
+        sources = revs.flatMap(({ name, commit }) => Object.keys(commit.snapshot).sort()
+          .filter(f => !linkId(commit.snapshot[f]) && wanted(f)).map(f => [`${name}:${f}`, commit.snapshot[f]]));
+      } else {
+        sources = opts.untracked ? untracked(() => true) : tracked(this, '');
+      }
+
+      // Barcha namunalar ichida eng chapdagi (teng bo‘lsa eng uzun) moslik
+      const find = (chars, from) => {
+        let found = null;
+        for (const { prog } of patterns) {
+          let start = from;
+          let hit = findMatch(prog, chars, start, type !== 'P', budget);
+          while (hit && opts.word) {
+            const [so, eo] = hit;
+            if (so < eo && (so === start || !isWordChar(chars[so - 1])) && !isWordChar(chars[eo])) break;
+            // git kabi: keyingi so‘z chegarasidan qayta qidiradi
+            start = so + 1;
+            while (start < chars.length && isWordChar(chars[start - 1])) start++;
+            charge(budget, start - so);
+            hit = start < chars.length ? findMatch(prog, chars, start, type !== 'P', budget) : null;
+          }
+          if (hit && (!found || hit[0] < found[0] || (hit[0] === found[0] && hit[1] > found[1]))) found = hit;
+        }
+        return found;
+      };
+
+      const out = [];
+      const push = text => {
+        if (out.length >= 5000) throw { tooLong: true };
+        out.push({ cls: '', text });
+      };
+      // git ustunni baytlarda sanaydi
+      const counted = { chars: null, index: 0, bytes: 0 }; // -o bitta qatorda ko‘p so‘raydi, boshidan sanamaslik uchun
+      const column = (chars, index) => {
+        if (counted.chars !== chars || index < counted.index) Object.assign(counted, { chars, index: 0, bytes: 0 });
+        for (; counted.index < index; counted.index++) {
+          const p = chars[counted.index].codePointAt(0);
+          counted.bytes += p < 128 ? 1 : p < 2048 ? 2 : p < 65536 ? 3 : 4;
+        }
+        return 1 + counted.bytes;
+      };
+      let success = false;
+      // Chiqishning eng birinchi ajratgichi tashlab yuboriladi (git ham shunday qiladi)
+      let skipped = false;
+      const separate = text => {
+        if (out.length || skipped) push(text);
+        else skipped = true;
+      };
+
+      const grepFile = (name, value) => {
+        let count = 0;
+        let lastHit = 0;
+        let lastShown = 0;
+        let matched = false; // oldingi qator namunaga mos keldimi
+        const lines = splitLines(value);
+        const prefix = (sign, lno, col) => (opts.noName || opts.heading ? '' : `${name}${sign}`)
+          + (opts.number ? `${lno}${sign}` : '') + (opts.column && col ? `${col}${sign}` : '');
+        const show = (lno, sign, chars, match) => {
+          if (opts.break && !lastShown) separate('');
+          else if ((before || after) && (!lastShown || lno > lastShown + 1)) separate('--');
+          // -o da mos joyi yo‘q qator hech narsa chiqarmaydi va "oxirgi ko‘rsatilgan" sanalmaydi
+          const print = (col, text) => {
+            if (opts.heading && !lastShown) push(name);
+            lastShown = lno;
+            push(prefix(sign, lno, col) + text);
+          };
+          if (!opts.only || opts.invert) {
+            print(match ? column(chars, match[0]) : Number(opts.invert && sign === ':'), lines[lno - 1]);
+            return;
+          }
+          for (let m = match; m && m[0] < m[1]; m = find(chars, m[1])) print(column(chars, m[0]), chars.slice(m[0], m[1]).join(''));
+        };
+        for (let lno = 1; lno <= lines.length; lno++) {
+          const full = max >= 0 && count >= max;
+          const trailing = lastHit && lno <= lastHit + after;
+          if (full && !trailing) break;
+          // git: oxirgi bo‘sh qatorga faqat mos kelmagan qatordan sakrab o‘tilganda yetib boradi
+          if (lno === lines.length && value.endsWith('\n') && lines[lno - 1] === ''
+            && (lno === 1 || matched || trailing || opts.invert || type === 'P')) break;
+          const chars = Array.from(lines[lno - 1]);
+          const match = find(chars, 0);
+          matched = Boolean(match);
+          if (!full && Boolean(match) !== Boolean(opts.invert)) {
+            count++;
+            lastHit = lno;
+            if (opts.without) return;
+            if (opts.quiet || opts.list) {
+              success = true;
+              if (!opts.quiet) push(name);
+              return;
+            }
+            if (opts.count) continue;
+            for (let n = Math.max(lastShown + 1, lno - before, 1); n < lno; n++) show(n, '-', null, null);
+            success = true;
+            show(lno, ':', chars, match);
+          } else if (!opts.count && lastHit && lno <= lastHit + after) {
+            show(lno, '-', chars, match);
+          }
+        }
+        if (opts.without) {
+          success = true;
+          if (!opts.quiet) push(name);
+        } else if (opts.count && count) {
+          success = true;
+          if (!opts.quiet) push(`${opts.noName ? '' : `${name}:`}${count}`);
+        }
+      };
+
+      let hint = false;
+      try {
+        sources.forEach(([name, value]) => grepFile(name, value));
+        if (!success && !opts.invert && !opts.without && !opts.quiet && !opts.untracked && !opts.cached && !revs.length) {
+          hint = untracked(f => !this.isTracked(f)).some(([, value]) => splitLines(value).some(line => find(Array.from(line), 0)));
+        }
+      } catch (e) {
+        if (e.tooBig) return tooBig();
+        if (!e.tooLong) throw e;
+        out.push({ cls: 'term-muted', text: '(Simulyator: faqat birinchi 5000 qator ko‘rsatildi.)' });
+      }
+
+      const code = success ? 0 : 1;
+      const note = text => ({ cls: 'term-muted', text });
+      if (opts.quiet) return { code, lines: [note(`(chiqish kodi: ${code ? '1 — mos qator yo‘q' : '0 — mos qator bor'})`)] };
+      if (success) return { code, lines: out };
+      const lines = [note(opts.without ? '(mos fayl topilmadi)' : '(mos qator topilmadi)')];
+      if (hint) lines.push(note('git grep faqat kuzatuvdagi fayllardan qidiradi. Yangi fayllar uchun --untracked qo‘shing yoki avval git add qiling.'));
+      return { code, lines };
+    }
+
+    // "--" siz yozilgan yo‘l ishchi papkada bormi (git shunday tekshiradi)
+    grepPathExists(path) {
+      const clean = path.replace(/^(\.\/+)+/, '');
+      if (clean === '.' || (clean === '' && path !== '')) return true;
+      return Object.keys(this.files).some(f => f === clean || f.startsWith(`${clean.replace(/\/+$/, '')}/`))
+        || Boolean(clean && this.outerLink(clean));
     }
 
     // ---------- Commit grafi bo‘ylab yurish ----------
@@ -3763,16 +4399,20 @@
         lines.push({ cls: 'term-muted', text: `Entering '${shown}'` });
         const values = { name: entry.name, sm_path: path, path, displaypath: shown, sha1: linkId(this.indexValue(path) ?? this.files[path]), toplevel: `~/${outer}` };
         const text = command.replace(/\$(\w+)|\$\{(\w+)\}/g, (all, a, b) => (Object.hasOwn(values, a ?? b) ? values[a ?? b] : all));
+        let status = 0; // git grep topmasa 1 qaytaradi: chiqishdan buni bilib bo‘lmaydi
         const output = this.inRepo(`${outer}/${path}`, () => {
           const [, plain] = text.match(/^echo\s+([^>]*)$/) || [];
           if (plain !== undefined) return [{ cls: '', text: this.tokenize(plain).join(' ') }];
-          return !text || text === 'true' || text === ':' ? [] : this.run(text).lines;
+          if (!text || text === 'true' || text === ':') return [];
+          const result = this.run(text);
+          status = result.code ?? 0;
+          return result.lines;
         });
         this.syncLinks();
         lines.push(...output);
         // status, diff va show qizil qatorni xato uchun emas, o‘zgarish uchun ham chiqaradi
         const reads = /^git\s+(status|diff|show|submodule)(\s|$)/.test(text);
-        const failed = output.some(l => (l.cls === 'term-err' && (!reads || /^(fatal|error|usage)/.test(l.text))) || l.text.startsWith('Hech narsa stage qilinmagan'));
+        const failed = status !== 0 || output.some(l => (l.cls === 'term-err' && (!reads || /^(fatal|error|usage)/.test(l.text))) || l.text.startsWith('Hech narsa stage qilinmagan'));
         if (failed && !lenient) return { failed, lines: [...lines, { cls: 'term-err', text: `fatal: run_command returned non-zero status for ${shown}` }] };
         if (!recursive || !this.isPopulated(path)) continue;
         const inner = this.inRepo(`${outer}/${path}`, () => this.foreachModule(command, { recursive, lenient, root }));
@@ -4620,6 +5260,10 @@
         if (!text || text.startsWith('-') || !file || extra !== undefined) return null;
         return () => String(this.files[file] ?? '').includes(text);
       }
+      if (tokens[0] === 'git' && tokens[1] === 'grep') {
+        const run = () => this.grepCommand(tokens.slice(2)).code;
+        return run() < 2 ? () => run() === 0 : null;
+      }
       return null;
     }
 
@@ -4882,10 +5526,11 @@
       return idx >= 0 ? idx % 4 : 0;
     }
 
-    tokenize(str) {
+    tokenize(str, keepEmpty = false) {
       const tokens = [];
       let cur = '';
       let quote = null;
+      let quoted = false;
       for (let i = 0; i < str.length; i++) {
         const ch = str[i];
         if (quote) {
@@ -4893,13 +5538,14 @@
           else cur += ch;
         } else if (ch === '"' || ch === "'") {
           quote = ch;
+          quoted = keepEmpty;
         } else if (ch === ' ') {
-          if (cur) { tokens.push(cur); cur = ''; }
+          if (cur || quoted) { tokens.push(cur); cur = ''; quoted = false; }
         } else {
           cur += ch;
         }
       }
-      if (cur) tokens.push(cur);
+      if (cur || quoted) tokens.push(cur);
       return tokens;
     }
 
