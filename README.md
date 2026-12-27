@@ -34,7 +34,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 | Guruh | Buyruqlar |
 |---|---|
 | Fayllar | `touch`, `echo "matn" > fayl`, `ls`, `cd`, `clear`, `help` |
-| Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `rm`, `commit` |
+| Asosiy | `git init`, `status`, `add`, `diff`, `restore`, `rm`, `commit`, `check-ignore` |
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick` |
 | Bekor qilish | `git reset`, `revert`, `stash`, `clean` |
 | Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `teammate` |

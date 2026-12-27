@@ -212,23 +212,23 @@
   // .gitignore matni -> qoidalar. Oxirgi mos kelgan qoida g‘olib
   function parseIgnore(text) {
     const rules = [];
-    for (const raw of text.split('\n')) {
+    text.split('\n').forEach((raw, index) => {
       const line = raw.replace(/\r$/, '').replace(/(\\ )? *$/, '$1');
-      if (!line || line.startsWith('#')) continue;
+      if (!line || line.startsWith('#')) return;
       const negate = line.startsWith('!');
       const body = negate ? line.slice(1) : line;
       const dirOnly = body.endsWith('/');
       const pattern = dirOnly ? body.slice(0, -1) : body;
-      if (!pattern) continue;
+      if (!pattern) return;
       const anchored = pattern.includes('/');
       const parts = pattern.replace(/^\//, '').split('/');
       const source = parts.map((part, i) => {
         const last = i === parts.length - 1;
-        if (part === '**') return last ? '[^]+' : '(?:[^]+/)?';
+        if (part === '**') return last ? '[^]*' : '(?:[^]+/)?';
         return globSource(part, '[^/]*', '[^/]') + (last ? '' : '/');
       }).join('');
-      rules.push({ negate, dirOnly, anchored, regex: globRegex(source) });
-    }
+      rules.push({ negate, dirOnly, anchored, regex: globRegex(source), line: index + 1, text: line });
+    });
     return rules;
   }
 
@@ -349,6 +349,7 @@
             { cls: 'term-muted', text: '  git restore [--staged] <f> — o‘zgarish/stagingni bekor qilish' },
             { cls: 'term-muted', text: '  git rm [--cached] [-r] [-f] [-n] <f> — faylni o‘chirish / faqat kuzatuvdan chiqarish' },
             { cls: 'term-muted', text: '  git clean -n | -f [-d] [-x|-X] — untracked fayllarni ko‘rish / o‘chirish' },
+            { cls: 'term-muted', text: '  git check-ignore [-v] <f>  — fayl ignore qilinganmi, qaysi qoida sabab' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
             { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
             { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
@@ -578,6 +579,9 @@
 
         case 'clean':
           return { lines: this.cleanCommand(args.slice(1)) };
+
+        case 'check-ignore':
+          return { lines: this.checkIgnoreCommand(args.slice(1)) };
 
         case 'commit': {
           const mIdx = args.indexOf('-m');
@@ -1364,17 +1368,77 @@
 
     // ---------- git rm, git clean va .gitignore ----------
 
-    // Faqat ildizdagi .gitignore o‘qiladi. Natija: fayl -> uni yashirgan yo‘l (faylning o‘zi yoki papkasi) yoki null
-    ignoreMatcher() {
+    // Faqat ildizdagi .gitignore o‘qiladi. Natija: (yo‘l, papkami) -> { rule, path } yoki null.
+    // path — qoida mos kelgan joy: yo‘lning o‘zi yoki uni yashirgan papka
+    ignoreLookup() {
       const rules = parseIgnore(String(fileIn(this.files, '.gitignore') ?? ''));
-      if (!rules.length) return () => null;
-      const isIgnored = (path, isDir) => {
+      const lastRule = (path, isDir) => {
         const name = path.slice(path.lastIndexOf('/') + 1);
-        const rule = rules.findLast(r => (isDir || !r.dirOnly) && r.regex.test(r.anchored ? path : name));
-        return Boolean(rule) && !rule.negate;
+        return rules.findLast(r => (isDir || !r.dirOnly) && r.regex.test(r.anchored ? path : name));
       };
-      // Papkaning o‘zi ignore qilingan bo‘lsa, ichidagi faylni "!" bilan qaytarib bo‘lmaydi
-      return file => parentDirs(file).find(dir => isIgnored(dir, true)) ?? (isIgnored(file, false) ? file : null);
+      return (path, isDir = false) => {
+        if (!rules.length) return null;
+        // Papkaning o‘zi ignore qilingan bo‘lsa, ichidagi faylni "!" bilan qaytarib bo‘lmaydi
+        const hidden = parentDirs(path).find(dir => lastRule(dir, true)?.negate === false);
+        const rule = hidden === undefined ? lastRule(path, isDir) : lastRule(hidden, true);
+        return rule ? { rule, path: hidden ?? path } : null;
+      };
+    }
+
+    // fayl -> uni yashirgan yo‘l (faylning o‘zi yoki papkasi) yoki null
+    ignoreMatcher() {
+      const lookup = this.ignoreLookup();
+      return file => {
+        const hit = lookup(file);
+        return hit && !hit.rule.negate ? hit.path : null;
+      };
+    }
+
+    // git check-ignore [-v [-n]] [-q] [--no-index] <yo‘l>...
+    checkIgnoreCommand(args) {
+      const { error, opts, names } = this.parsePathArgs('check-ignore', args, {
+        '-v': 'verbose', '--verbose': 'verbose', '-n': 'non-matching', '--non-matching': 'non-matching',
+        '-q': 'quiet', '--quiet': 'quiet', '--no-index': 'no-index'
+      });
+      if (error) return error;
+      const has = o => opts.includes(o);
+      const fatal = text => [{ cls: 'term-err', text: `fatal: ${text}` }];
+      if (!names.length) return fatal('no path specified');
+      if (has('quiet') && names.length > 1) return fatal('--quiet is only valid with a single pathname');
+      if (has('quiet') && has('verbose')) return fatal('cannot have both --quiet and --verbose');
+      if (has('non-matching') && !has('verbose')) return fatal('--non-matching is only valid with --verbose');
+
+      const lookup = this.ignoreLookup();
+      const tracked = has('no-index') ? [] : this.trackedFiles();
+      const lines = [];
+      const notes = [];
+      for (const name of names) {
+        const path = [];
+        const outside = `${name}: '${name}' is outside repository at '~/${this.folder}'`;
+        if (/^(\/|~(\/|$)|[a-z]:[/\\])/i.test(name)) return fatal(outside); // to‘liq yo‘l
+        for (const part of name.split('/')) {
+          if (part === '..' && !path.length) return fatal(outside);
+          if (part === '..') path.pop();
+          else if (part && part !== '.') path.push(part);
+        }
+        const clean = path.join('/');
+        const isDir = Object.keys(this.files).some(f => f.startsWith(`${clean}/`));
+        // Kuzatuvdagi faylga (va ichida shunday fayl bor papkaga) .gitignore ta’sir qilmaydi
+        const isTracked = tracked.some(f => f === clean || f.startsWith(`${clean}/`));
+        // Git "papka/" ni papkaning ichi deb tekshiradi
+        const hit = clean && !isTracked ? lookup(name.endsWith('/') ? `${clean}/` : clean, isDir) : null;
+        if (hit && (has('verbose') || !hit.rule.negate)) {
+          lines.push({ cls: hit.rule.negate ? 'term-ok' : 'term-warn', text: has('verbose') ? `.gitignore:${hit.rule.line}:${hit.rule.text}\t${name}` : name });
+          if (hit.rule.negate) notes.push(`${name} — "!" qoidasi sabab ignore qilinmaydi.`);
+        } else {
+          if (has('non-matching')) lines.push({ cls: '', text: `::\t${name}` });
+          notes.push(isTracked
+            ? `${name} kuzatuvda (tracked), .gitignore unga ta’sir qilmaydi. Kuzatuvdan chiqarish: git rm --cached ${name}`
+            : `${name} ignore qilinmagan.`);
+        }
+      }
+      if (has('quiet')) return [{ cls: 'term-muted', text: `(chiqish kodi: ${lines.length ? '0 — ignore qilingan' : '1 — ignore qilinmagan'})` }];
+      return [...lines, ...notes.map(text => ({ cls: 'term-muted', text }))];
     }
 
     // "--" dan keyingi hamma narsa yo‘l hisoblanadi
