@@ -24,7 +24,7 @@
   }
 
   // Har bir papkada (repozitoriyda) alohida saqlanadigan holat. Serverlar va buyruqlar tarixi esa umumiy
-  const WORKTREE_FIELDS = ['head', 'detached', 'files', 'committedFiles', 'staged', 'removed', 'op', 'bisect', 'reflog', 'linkIndex', 'modules', 'module'];
+  const WORKTREE_FIELDS = ['head', 'detached', 'files', 'committedFiles', 'staged', 'removed', 'op', 'revertN', 'bisect', 'reflog', 'linkIndex', 'modules', 'module'];
   // Bitta repozitoriyning worktreelari shu obyektlarga birgalikda (reference orqali) ega.
   // Shuning uchun ular faqat joyida o‘zgartiriladi: reset() va clone dan boshqa joyda yangisi tayinlanmaydi
   const SHARED_FIELDS = [
@@ -842,6 +842,7 @@
       this.notes = new Map(); // notes reflari: ref -> Map(commit id -> matn)
       this.noteBlobs = new Map(); // blob id -> matn (git notes add -C)
       this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
+      this.revertN = null; // conflictsiz "revert -n" holati (git dagi REVERT_HEAD): { id, message, head, written }
       this.bisect = null; // { orig, bad, good, skip, expected, log } — git bisect davom etayotgan bo‘lsa
       this.reflog = [
         { head: rootId, action: 'commit (initial): chore: loyiha yaratildi' }
@@ -966,6 +967,7 @@
             { cls: 'term-muted', text: '  git stash [pop|list]       — vaqtincha saqlash' },
             { cls: 'term-muted', text: '  git reset --soft|--mixed|--hard <HEAD~n|hash|branch>' },
             { cls: 'term-muted', text: '  git revert [-m 1] <hash>   — commitni teskari qilish' },
+            { cls: 'term-muted', text: '  git revert -n <hash>...    — teskari o‘zgarishni faqat stage qilish (commit qilmaydi)' },
             { cls: 'term-muted', text: '  git cherry-pick [-n] <hash> — commitni joriy branchga ko‘chirish' },
             { cls: 'term-muted', text: '  git bisect start|good|bad|skip|run|log|reset — bug keltirgan commitni topish' },
             { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
@@ -1068,6 +1070,10 @@
           if (this.bisect) {
             lines.push({ cls: 'term-warn', text: `You are currently bisecting, started from ${this.bisect.orig.detached ? '' : 'branch '}'${this.bisect.orig.head}'.` });
             lines.push({ cls: 'term-muted', text: '  (tugatish: git bisect reset)' });
+          }
+          if (this.revertN) {
+            lines.push({ cls: 'term-warn', text: `You are currently reverting commit ${this.revertN.id}.` });
+            lines.push({ cls: 'term-muted', text: '  (tugatish: git commit -m "xabar" yoki git revert --continue; bekor qilish: git revert --abort)' });
           }
           if (this.op) {
             lines.push(conflicts.length
@@ -1246,7 +1252,7 @@
           });
           if (special) return { lines: this.commitWithFlags(words) };
           const mIdx = args.indexOf('-m');
-          const msg = mIdx !== -1 ? args[mIdx + 1] : (this.op ? this.op.message : null);
+          const msg = mIdx !== -1 ? args[mIdx + 1] : (this.revertN?.message ?? (this.op ? this.op.message : null));
           if (!msg) {
             return { lines: [{ cls: 'term-err', text: 'Xabar kiriting: git commit -m "feat: ..."' }] };
           }
@@ -1340,6 +1346,7 @@
             const linked = this.createBranch(target, start, args[3]);
             this.head = target;
             this.detached = false;
+            this.revertN = null; // git kabi: checkout revert -n holatini yopadi
             this.reflog.unshift({ head: start.id, action: `checkout: moving to ${target}` });
             return { lines: [...linked, { cls: 'term-ok', text: `Switched to a new branch '${target}'` }] };
           }
@@ -1360,6 +1367,7 @@
             this.moveTree(snapshot);
             this.head = target;
             this.detached = false;
+            this.revertN = null; // git kabi: checkout revert -n holatini yopadi
             this.reflog.unshift({ head: this.branches[target], action: `checkout: moving to ${target}` });
             return { lines: [{ cls: 'term-ok', text: `Switched to branch '${target}'` }] };
           }
@@ -1386,6 +1394,7 @@
             this.getBranchColor(target);
             this.head = target;
             this.detached = false;
+            this.revertN = null; // git kabi: checkout revert -n holatini yopadi
             this.reflog.unshift({ head: id, action: `checkout: moving to ${target}` });
             return {
               lines: [
@@ -1411,6 +1420,7 @@
             this.moveTree(commitMatch.snapshot);
             this.head = commitMatch.id;
             this.detached = true;
+            this.revertN = null; // git kabi: checkout revert -n holatini yopadi
             this.reflog.unshift({ head: commitMatch.id, action: `checkout: moving to ${target}` });
             return {
               lines: [
@@ -1539,6 +1549,7 @@
           this.stashCount++;
           this.files = { ...this.committedFiles, ...Object.fromEntries(all.filter(isKept)) };
           this.clearStaged();
+          if (moved.length) this.revertN = null; // git kabi: saqlaydigan narsa bo‘lmasa, holat o‘zgarmaydi
           return { lines: [{ cls: 'term-ok', text: `Saved working directory and index state On ${this.head}: ${msg}` }] };
         }
 
@@ -1585,17 +1596,21 @@
           }
           this.committedFiles = { ...snap };
           this.op = null;
+          this.revertN = null;
           this.moveHead(target.id);
           this.reflog.unshift({ head: target.id, action: `reset --${mode}: moving to ${rev}` });
           return { lines: [{ cls: 'term-warn', text: `HEAD is now at ${target.id} (--${mode})` }] };
         }
 
         case 'revert': {
-          if (args.includes('--abort')) return { lines: this.abortOp('revert') };
-          if (args.includes('--continue')) return { lines: this.continueOp('revert') };
-          if (args.includes('-n') || args.includes('--no-commit')) {
-            return { lines: [{ cls: 'term-err', text: 'Simulyatorda revert --no-commit qo‘llab-quvvatlanmaydi.' }] };
+          const staging = this.revertN || (this.op && this.op.type === 'revert' && this.op.noCommit);
+          if (args.includes('--abort')) return { lines: staging ? this.resetRevert() : this.abortOp('revert') };
+          if (args.includes('--continue')) return { lines: this.revertN ? this.continueRevertN() : this.continueOp('revert') };
+          if (args.includes('--skip')) {
+            return { lines: staging ? this.resetRevert(true) : [{ cls: 'term-err', text: 'error: no revert in progress' }, { cls: 'term-err', text: 'fatal: revert failed' }] };
           }
+          if (args.includes('--quit')) return { lines: staging ? this.quitRevert() : [{ cls: 'term-muted', text: 'Tugallanmagan revert yo‘q.' }] };
+          if (this.wantsNoCommit(args)) return { lines: this.revertNoCommit(args) };
           const mIdx = args.indexOf('-m');
           const mainline = mIdx !== -1 ? Number(args[mIdx + 1]) : null;
           const rev = args.find((a, i) => i > 0 && !a.startsWith('-') && (mIdx === -1 || i !== mIdx + 1)) || 'HEAD';
@@ -3223,6 +3238,9 @@
 
     // Indexga ishchi papkadagi holatni yozadi ("git add" kabi)
     stageFile(f) {
+      // "git add" qilingan fayl endi "revert -n" yozgan holatidan farq qilsa ham --abort uni to‘xtatmaydi
+      if (this.revertN) this.revertN.written.delete(f);
+      if (this.op && this.op.type === 'revert') this.op.written?.delete(f);
       this.linkIndex.delete(f); // yangi qiymatini syncLinks yozadi
       if (this.files[f] === this.committedFiles[f]) return this.unstageFile(f);
       this.staged.add(f);
@@ -3330,6 +3348,7 @@
     // remote: hamkasb commiti yoki pull yaratgan merge (missiyalar uni foydalanuvchi ishi deb hisoblamaydi)
     // author: rebase, cherry-pick va amend asl muallifni saqlaydi, qolgan hammasi foydalanuvchiniki
     addCommit(message, parents, snapshot, remote = Boolean(this.op && this.op.remote), author = (this.op && this.op.author) || 'Siz') {
+      this.revertN = null; // git kabi: commit qilinsa revert -n holati tugaydi
       const rebasing = this.op && this.op.type === 'rebase' ? this.op : null;
       const branch = (rebasing && rebasing.branch) || (this.detached ? 'detached' : this.head);
       const id = genHash(this.counter++);
@@ -3359,8 +3378,8 @@
       const id = this.addCommit(message, parents, snapshot);
       this.files = files;
       this.clearStaged();
-      if (type === 'merge' || type === 'revert') this.op = null;
-      if (type === 'rebase' || type === 'cherry-pick') this.op.message = null;
+      if (type === 'merge' || (type === 'revert' && !this.op.todo?.length)) this.op = null;
+      if (this.op && (type === 'rebase' || type === 'cherry-pick' || type === 'revert')) this.op.message = null;
       if (type === 'rebase') this.op.remote = false;
       if (this.op) this.op.author = null;
       if (type === 'cherry-pick' && !this.op.todo.length) this.op = null;
@@ -3407,7 +3426,7 @@
         restore();
         return this.nothingToCommit(opts.all);
       }
-      const message = opts.message ?? (this.op ? this.op.message : null);
+      const message = opts.message ?? this.revertN?.message ?? (this.op ? this.op.message : null);
       if (!message || !message.trim()) {
         restore();
         return fail(opts.message === null ? 'Xabar kiriting: git commit -m "feat: ..."' : 'Aborting commit due to empty commit message.');
@@ -3509,7 +3528,8 @@
       this.files = files;
       this.clearStaged();
       // rebase davom etadi (op.message tegilmaydi: git kabi keyin stage qilingani o‘sha xabar bilan commit bo‘ladi)
-      if (type === 'revert' || (type === 'cherry-pick' && !this.op.todo.length)) this.op = null;
+      if ((type === 'revert' && !this.op.todo?.length) || (type === 'cherry-pick' && !this.op.todo.length)) this.op = null;
+      if (this.op && type === 'revert') this.op.message = null; // qolgan commitlar uchun --continue kutiladi
       this.reflog.unshift({ head: id, action: `commit (amend): ${message}` });
       const lines = [{ cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` }];
       if (pushed) lines.push({ cls: 'term-muted', text: 'Eski commit serverda bor: oddiy git push rad etiladi (o‘z branchingizda git push --force).' });
@@ -3954,6 +3974,7 @@
           notes: new Map(), // Git kabi: clone notes larni olib kelmaydi
           noteBlobs: new Map(),
           op: null,
+          revertN: null,
           bisect: null,
           reflog: [{ head: headId, action: `clone: from ${url}` }],
           commits,
@@ -4260,6 +4281,7 @@
         modules: new Map(), // git kabi: har bir worktree submodulelarni alohida yuklaydi
         module: null,
         op: null,
+        revertN: null,
         bisect: null,
         reflog: [{ head: start.id, action: 'reset: moving to HEAD' }]
       });
@@ -4583,7 +4605,7 @@
       const state = this.repos.get(sub.folder);
       this.repos.delete(sub.folder);
       this.modules.set(state.module, {
-        ...state, files: { ...state.committedFiles }, staged: new Set(), removed: new Set(), linkIndex: new Map(), op: null
+        ...state, files: { ...state.committedFiles }, staged: new Set(), removed: new Set(), linkIndex: new Map(), op: null, revertN: null
       });
     }
 
@@ -5150,6 +5172,7 @@
       this.moveTree(snapshot);
       this.head = target;
       this.detached = true;
+      this.revertN = null; // git kabi: checkout revert -n holatini yopadi
       this.reflog.unshift({ head: target, action: `checkout: moving to ${target}` });
       return { failed: false, lines: [], left };
     }
@@ -5991,6 +6014,7 @@
         if (!(f in res.snapshot)) this.removed.add(f);
       });
       this.op.conflicts = new Set(names);
+      this.revertN = null; // git kabi: conflict xabari oldingisining o‘rniga yoziladi
       return [
         ...res.conflicts.flatMap(c => [
           ...(c.kind === 'submodule' ? [{ cls: 'term-err', text: `Failed to merge submodule ${c.file}${c.reason && ` (${c.reason})`}` }] : []),
@@ -6204,6 +6228,7 @@
       this.head = isBranch ? target : commit.id;
       this.detached = !isBranch;
       this.bisect = null;
+      this.revertN = null; // git kabi: checkout revert -n holatini yopadi
       this.reflog.unshift({ head: commit.id, action: `checkout: moving to ${target}` });
       return [{ cls: 'term-ok', text: isBranch ? `Switched to branch '${target}'` : `HEAD is now at ${commit.id} ${commit.message}` }];
     }
@@ -6269,8 +6294,25 @@
 
     // fetch va push to‘xtagan amalga tegmaydi; pull o‘zi tekshiradi (git kabi, ba’zan avval fetch qiladi)
     checkPausedOp(sub, args) {
+      const op = this.op;
+      // Conflicti hal qilingan "revert -n" endi oddiy staged holat (ketma-ketlikda commit qolmagan bo‘lsa)
+      if (op && op.type === 'revert' && op.noCommit && !op.conflicts.size && !op.todo.length) {
+        this.revertN = { id: op.id, message: op.message, head: this.head, written: op.written };
+        this.op = null;
+      }
+      // checkout bilan HEAD almashgan bo‘lsa, git kabi revert holati tugaydi
+      if (this.revertN && this.revertN.head !== this.head) this.revertN = null;
+      if (this.revertN && sub === 'switch') {
+        return [
+          { cls: 'term-err', text: 'fatal: cannot switch branch while reverting' },
+          { cls: 'term-muted', text: 'Consider "git revert --quit" or "git worktree add".' }
+        ];
+      }
       if (!this.op) return null;
-      const finishing = args.includes('--continue') || args.includes('--abort');
+      const finishing = args.includes('--continue') || args.includes('--abort') ||
+        (sub === 'revert' && this.op.type === 'revert' && this.op.noCommit && (args.includes('--skip') || args.includes('--quit')));
+      // git kabi: merge/rebase/cherry-pick conflicti hal qilingan bo‘lsa, "revert -n" ishlaydi
+      if (sub === 'revert' && this.op.type !== 'revert' && !this.op.conflicts.size && this.wantsNoCommit(args)) return null;
       const blocked =
         ['switch', 'checkout'].includes(sub) ||
         (sub === 'bisect' && args[1] !== 'log') ||
@@ -6339,6 +6381,7 @@
       }
       this.clearStaged();
       this.op = null;
+      this.revertN = null; // git kabi: --abort dagi reset revert -n holatini ham yopadi
       // Amaldan oldin stage qilingan fayllar qaytariladi; pauza paytida foydalanuvchi tahrirlagani saqlanadi
       (op.origStaged || []).forEach(([f, content, wasRemoved]) => {
         const expected = op.written.has(f) ? op.written.get(f) : content;
@@ -6377,11 +6420,185 @@
         const lines = this.staged.size ? [this.commitStaged(this.op.message)] : [];
         return [...lines, ...this.replayRebase()];
       }
+      if (type === 'revert' && this.op.noCommit) {
+        const seq = this.op;
+        if (this.staged.size && !seq.message) return this.stagedLeftoverError();
+        const lines = this.staged.size ? [this.commitStaged(seq.message)] : [];
+        this.op = null;
+        const res = this.runRevertNoCommit(seq.todo, seq.mainline);
+        if (res.failed) this.op = seq;
+        return [...lines, ...res.lines];
+      }
       if (type === 'revert' && !this.staged.size) {
         this.op = null;
         return [{ cls: 'term-muted', text: 'nothing to commit: revert yakunlandi, o‘zgarish yo‘q.' }];
       }
       return [this.commitStaged(this.op.message)];
+    }
+
+    // ---------- git revert -n / --no-commit ----------
+
+    wantsNoCommit(args) {
+      return args.some(a => a === '--no-commit' || /^-[a-z]*n[a-z0-9]*$/.test(a));
+    }
+
+    revertNoCommit(args) {
+      const fail = text => [{ cls: 'term-err', text }];
+      const revs = [];
+      let mainline = null;
+      for (let i = 1; i < args.length; i++) {
+        const word = args[i];
+        const short = word.match(/^-n*m(\d*)$/); // -m 1, -m1, -nm 1
+        const long = word.match(/^--mainline(?:=(.*))?$/);
+        if (short) mainline = short[1] || args[++i] || '';
+        else if (long) mainline = long[1] ?? args[++i] ?? '';
+        else if (word === '--no-commit' || word === '--no-edit' || /^-n+$/.test(word)) continue;
+        else if (word.startsWith('-')) return fail(`Simulyatorda revert -n bilan "${word}" qo‘llab-quvvatlanmaydi. Mumkin: -n, -m 1, --no-edit.`);
+        else revs.push(word);
+      }
+      if (!revs.length) return fail('Commitni kiriting: git revert -n <hash>');
+      if (revs.length > 1 && revs.some(r => r.includes('..'))) return fail('Simulyatorda revert -n bilan faqat bitta oraliq yoki alohida commitlar yoziladi.');
+
+      const picks = [];
+      for (const rev of revs) {
+        const range = this.resolveRange(rev);
+        if (!range) return fail(`fatal: bad revision '${rev}'`);
+        // Oraliq git kabi yangisidan eskisiga qarab bekor qilinadi
+        picks.push(...(rev.includes('..') ? [...range].reverse() : range));
+      }
+      if (!picks.length) return fail('error: empty commit set passed');
+      const number = mainline === null ? null : Number(mainline);
+      for (const c of picks) {
+        const isMerge = c.parents.length > 1;
+        if (isMerge && number === null) return fail(`error: commit ${c.id} is a merge but no -m option was given.`);
+        if (number !== null && (!isMerge || !c.parents[number - 1])) return fail(`error: commit ${c.id} does not have parent ${mainline}`);
+      }
+      return this.runRevertNoCommit([...new Set(picks)], number || 1).lines;
+    }
+
+    // Teskari o‘zgarishlarni indexga (HEAD ga emas) birma-bir qo‘llaydi. Avval hammasi hisoblanadi:
+    // saqlanmagan o‘zgarish ustidan yozilsa, hech narsa o‘zgarmaydi
+    runRevertNoCommit(picks, mainline) {
+      if (!picks.length) return { lines: [] };
+      const start = this.stagedSnapshot();
+      const subs = this.populatedPaths();
+      const untracked = f => this.removed.has(f) || !(f in this.committedFiles);
+      let index = start;
+      let stop = null;
+      let last = null;
+      for (let i = 0; i < picks.length && !stop; i++) {
+        const c = picks[i];
+        const parent = this.getParent(c, mainline);
+        const res = this.mergeSnapshots(c.snapshot, index, parent ? parent.snapshot : {}, `parent of ${c.id}`);
+        const touched = new Set([...this.changedFiles(index, res.snapshot), ...res.conflicts.map(x => x.file)]);
+        const dirty = [...touched].filter(f => {
+          const kind = this.overSubmodule(f, res.snapshot[f], subs);
+          if (kind) return kind === 'clash';
+          if (!(f in this.files)) return false;
+          if (this.removed.has(f)) return true;
+          return !this.staged.has(f) && this.files[f] !== this.committedFiles[f];
+        });
+        const clash = res.conflicts.length && this.op; // ikkita to‘xtagan amalni birga saqlab bo‘lmaydi
+        if (dirty.length) {
+          const fresh = dirty.every(untracked);
+          return {
+            failed: true,
+            lines: [
+              { cls: 'term-err', text: fresh ? 'error: The following untracked working tree files would be overwritten by merge:' : 'error: Your local changes to the following files would be overwritten by merge:' },
+              ...dirty.map(f => ({ cls: 'term-err', text: `    ${f}` })),
+              { cls: 'term-err', text: 'fatal: revert failed' },
+              { cls: 'term-muted', text: fresh ? 'Avval faylni boshqa joyga olib qo‘ying yoki o‘chiring.' : 'Avval commit yoki stash qiling.' }
+            ]
+          };
+        }
+        if (clash) {
+          return { failed: true, lines: [{ cls: 'term-err', text: `Simulyatorda ${this.op.type} tugamagan paytda conflict beradigan revert -n qo‘llanmaydi. Avval uni tugating.` }] };
+        }
+        last = c;
+        if (res.conflicts.length) stop = { c, res, todo: picks.slice(i + 1) };
+        else index = res.snapshot;
+      }
+
+      const target = stop ? stop.res.snapshot : index;
+      const conflicted = new Set(stop ? stop.res.conflicts.map(x => x.file) : []);
+      const changed = this.changedFiles(start, target).filter(f => !conflicted.has(f));
+      changed.forEach(f => {
+        if (f in target) this.files[f] = target[f];
+        else delete this.files[f];
+        this.stageFile(f);
+      });
+      const message = `Revert "${last.message}"`;
+      if (stop) {
+        conflicted.forEach(f => {
+          if (f in target) this.files[f] = target[f]; // indexda o‘chirilgan fayl ham ishchi papkaga qaytadi (git kabi)
+          this.unstageFile(f);
+        });
+        this.op = { type: 'revert', noCommit: true, id: last.id, message, todo: stop.todo, mainline, conflicts: new Set(), written: new Map() };
+        const lines = this.pauseOnConflict(stop.res);
+        this.op.written = new Map([...this.staged].map(f => [f, this.files[f]]));
+        return { lines };
+      }
+      this.revertN = { id: last.id, message, head: this.head, written: new Map([...this.staged].map(f => [f, this.files[f]])) };
+      return {
+        lines: [
+          changed.length
+            ? { cls: 'term-ok', text: `Staged (revert): ${changed.join(', ')}` }
+            : { cls: 'term-muted', text: 'O‘zgarish yo‘q: bu allaqachon bekor qilingan.' },
+          { cls: 'term-muted', text: 'Commit qilinmadi. Tugatish: git commit -m "xabar". Bekor qilish: git revert --abort' }
+        ]
+      };
+    }
+
+    continueRevertN() {
+      if (this.op && this.op.conflicts.size) return this.unmergedError();
+      if (!this.staged.size) return [{ cls: 'term-warn', text: 'nothing to commit: chiqish uchun git revert --quit' }];
+      return [this.commitStaged(this.revertN.message)];
+    }
+
+    // --abort va --skip ("git reset --merge" kabi): index HEAD ga qaytadi, indexda o‘zgarmagan fayllarga tegilmaydi
+    resetRevert(skip = false) {
+      const op = this.op;
+      if (op && op.type !== 'revert' && op.type !== 'merge') return this.pausedOpError();
+      if (skip && op && op.type === 'revert' && !op.message && !op.conflicts.size) {
+        return [
+          { cls: 'term-err', text: 'error: there is nothing to skip' },
+          { cls: 'term-muted', text: 'Commit qilib bo‘lgansiz. Davom etish: git revert --continue' }
+        ];
+      }
+      const state = this.revertN || op;
+      const conflicts = op && op.conflicts ? op.conflicts : new Set();
+      const paths = [...new Set([...this.staged, ...conflicts])];
+      const isLink = f => Boolean(linkId(fileIn(this.files, f)) || linkId(fileIn(this.committedFiles, f))) && this.isPopulated(f);
+      for (const f of paths) {
+        if (isLink(f)) continue;
+        const edited = state.written.has(f) && this.files[f] !== state.written.get(f);
+        const fresh = this.removed.has(f) && f in this.files && this.files[f] !== this.committedFiles[f];
+        if (edited || fresh) {
+          return [
+            { cls: 'term-err', text: edited ? `error: Entry '${f}' not uptodate. Cannot merge.` : `error: Untracked working tree file '${f}' would be overwritten by merge.` },
+            { cls: 'term-err', text: "fatal: Could not reset index file to revision 'HEAD'." },
+            { cls: 'term-muted', text: `O‘zgarishni saqlash: git add ${f} → git commit -m "xabar"` }
+          ];
+        }
+      }
+      paths.filter(f => !isLink(f)).forEach(f => {
+        if (f in this.committedFiles) this.files[f] = this.committedFiles[f];
+        else delete this.files[f];
+      });
+      this.clearStaged();
+      this.revertN = null;
+      this.op = null;
+      if (skip && op && op.todo?.length) return this.runRevertNoCommit(op.todo, op.mainline).lines;
+      return [{ cls: 'term-warn', text: 'revert bekor qilindi: index HEAD holatiga qaytdi.' }];
+    }
+
+    quitRevert() {
+      if (this.op && this.op.type === 'revert' && this.op.conflicts.size) {
+        return [{ cls: 'term-err', text: 'Simulyatorda conflict paytida revert --quit qo‘llab-quvvatlanmaydi. Hal qiling (git add) yoki git revert --abort.' }];
+      }
+      this.revertN = null;
+      if (this.op && this.op.type === 'revert') this.op = null; // qolgan commitlar unutiladi
+      return [{ cls: 'term-muted', text: 'revert holati tozalandi, o‘zgarishlar joyida qoldi.' }];
     }
 
     // Tanlangan commitlarning o‘zgarishini joriy branchga birma-bir qo‘llaydi
@@ -6416,6 +6633,7 @@
           op.author = c.author;
         }
         if (res.conflicts.length) return [...lines, ...this.pauseOnConflict(res)];
+        if (op.noCommit && this.revertN) this.revertN.message = c.message; // git kabi: keyingi commit xabari shu bo‘ladi
 
         if (!changed.length) {
           lines.push({ cls: 'term-muted', text: `${c.id}: bu o‘zgarish allaqachon bor, tashlab ketildi.` });

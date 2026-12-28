@@ -42,6 +42,8 @@ Qo'llab-quvvatlanadigan buyruqlar:
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
 
+`git revert -n <commit>` (yoki `--no-commit`) teskari o'zgarishni index va ishchi papkaga yozadi, commit qilmaydi: bir nechta revertni bitta commitga yig'ish mumkin. Bekor qilish: `git revert --abort`. Cheklovlar: rename aniqlanmaydi; bir nechta commitdan biri saqlanmagan o'zgarishga tegsa, hech biri qo'llanmaydi; bir nechta commitli revert conflictda to'xtab turganda `git reset --hard` yoki `checkout` qolgan commitlarni unutadi.
+
 `git commit --amend -m "..."` yoki `--amend --no-edit` oxirgi commitni qayta yozadi: branch yangi commitga o'tadi, eskisi `git reflog` orqali topiladi. `git commit -am "..."` kuzatuvdagi o'zgarish va o'chirishlarni stage qilib commit qiladi, yangi fayllarni olmaydi.
 
 `origin` serveri ham simulyatsiya qilingan: u brauzer ichida turadi va internetga hech narsa yuborilmaydi. `teammate [fayl] ["matn"] [--branch nom]` Git buyrug'i emas, u hamkasb nomidan to'g'ridan-to'g'ri `origin` ga commit yozadi. Shundan keyin `git fetch`, `git pull` va rad etilgan `git push` ni sinab ko'rish mumkin.
