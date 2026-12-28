@@ -42,7 +42,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
 
-`git commit --amend -m "..."` yoki `--amend --no-edit` oxirgi commitni qayta yozadi: branch yangi commitga o'tadi, eskisi `git reflog` orqali topiladi.
+`git commit --amend -m "..."` yoki `--amend --no-edit` oxirgi commitni qayta yozadi: branch yangi commitga o'tadi, eskisi `git reflog` orqali topiladi. `git commit -am "..."` kuzatuvdagi o'zgarish va o'chirishlarni stage qilib commit qiladi, yangi fayllarni olmaydi.
 
 `origin` serveri ham simulyatsiya qilingan: u brauzer ichida turadi va internetga hech narsa yuborilmaydi. `teammate [fayl] ["matn"] [--branch nom]` Git buyrug'i emas, u hamkasb nomidan to'g'ridan-to'g'ri `origin` ga commit yozadi. Shundan keyin `git fetch`, `git pull` va rad etilgan `git push` ni sinab ko'rish mumkin.
 
@@ -55,7 +55,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 Haqiqiy Git'dan farqlari:
 
 - Conflict qator emas, butun fayl bo'yicha aniqlanadi.
-- `git commit --amend` faqat `-m "xabar"` (bitta), `--no-edit` va `--allow-empty` bilan ishlaydi: muharrir ochilmaydi, `-a`, `--author`, `--reset-author`, `--date`, `-C`, `--fixup` rad etiladi.
+- `git commit --amend` va `git commit -a` faqat bir-biri, `-m "xabar"` (bitta), `--no-edit` va `--allow-empty` bilan ishlaydi: muharrir ochilmaydi, `--author`, `--reset-author`, `--date`, `-C`, `--fixup` rad etiladi.
 - `git add` dan keyin fayl yana o'zgartirilsa, commitga oxirgi matn tushadi.
 - Faqat ildizdagi `.gitignore` o'qiladi (`*`, `?`, `[abc]`, `**`, `papka/`, `/yo'l`, `!istisno`). Papka ichidagi `.gitignore` va `.git/info/exclude` hisobga olinmaydi. Ignore qilingan fayl ustidan yozib yuboradigan `switch`, `merge` va `pull` rad etiladi, haqiqiy Git esa uni ogohlantirmasdan almashtiradi.
 - Merge commitda `git show` birlashgan (`diff --cc`) ko'rinish o'rniga birinchi parentga nisbatan diffni chiqaradi.

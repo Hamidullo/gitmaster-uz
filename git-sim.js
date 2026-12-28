@@ -952,6 +952,7 @@
             { cls: 'term-muted', text: '  git clean -n | -f [-d] [-x|-X] — untracked fayllarni ko‘rish / o‘chirish' },
             { cls: 'term-muted', text: '  git check-ignore [-v] <f>  — fayl ignore qilinganmi, qaysi qoida sabab' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
+            { cls: 'term-muted', text: '  git commit -am "xabar"     — kuzatuvdagi o‘zgarishlarni stage qilib commit' },
             { cls: 'term-muted', text: '  git commit --amend -m | --no-edit — oxirgi commitni qayta yozish' },
             { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
             { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
@@ -1236,14 +1237,14 @@
 
         case 'commit': {
           const words = this.tokenize(input.slice(3).trim(), true).slice(1);
-          // -m "--amend" bayroq emas, xabar
+          // --amend, -a (-am) va -mxabar alohida o‘qiladi. -m dan keyingi so‘z bayroq emas, xabar
           let isMessage = false;
-          const amend = words.some(word => {
+          const special = words.some(word => {
             const skip = isMessage;
             isMessage = !skip && /^-[a-z]*m$/.test(word);
-            return !skip && word === '--amend';
+            return !skip && /^(--amend|--all|-[a-ln-z]*a[a-ln-z]*|-a+m.*|-m.+)$/.test(word);
           });
-          if (amend) return { lines: this.amendCommit(words) };
+          if (special) return { lines: this.commitWithFlags(words) };
           const mIdx = args.indexOf('-m');
           const msg = mIdx !== -1 ? args[mIdx + 1] : (this.op ? this.op.message : null);
           if (!msg) {
@@ -3367,25 +3368,106 @@
       return { cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` };
     }
 
-    // git commit --amend: HEAD o‘rniga o‘sha ota-onalar va muallif bilan yangi commit; eskisi grafikda va reflogda qoladi
-    amendCommit(words) {
+    // --amend va -a li commit: bayroqlar chapdan o‘ngga o‘qiladi, notanishi rad etiladi (jim tashlab yuborilmaydi)
+    commitWithFlags(words) {
       const fail = (...texts) => texts.map(text => ({ cls: 'term-err', text }));
-      let message = null;
-      let noEdit = false;
-      let allowEmpty = false;
+      const opts = { message: null, noEdit: false, allowEmpty: false, all: false };
+      let amend = false;
+      let unknown = null;
+      let messages = 0;
       for (let i = 0; i < words.length; i++) {
         const word = words[i];
-        if (word === '-m') {
-          if (i + 1 === words.length) return fail('error: switch `m\' requires a value');
-          if (message !== null) return fail('Simulyatorda --amend bilan faqat bitta -m ishlaydi.');
-          message = words[++i].trimEnd();
-        } else if (word === '--no-edit') noEdit = true;
-        else if (word === '--allow-empty') allowEmpty = true;
-        else if (word !== '--amend') {
-          return fail(`Simulyatorda --amend bilan "${word}" qo‘llab-quvvatlanmaydi. Mumkin: -m "xabar", --no-edit, --allow-empty.`);
-        }
+        // -m "x", -am "x", -amx, -mx
+        const flag = word.match(/^-(a*)m(.*)$/);
+        if (flag) {
+          if (!flag[2] && i + 1 === words.length) return fail('error: switch `m\' requires a value');
+          opts.message = (flag[2] || words[++i]).trimEnd();
+          opts.all = opts.all || Boolean(flag[1]);
+          messages++;
+        } else if (word === '--all' || /^-a+$/.test(word)) opts.all = true;
+        else if (word === '--amend') amend = true;
+        else if (word === '--no-edit') opts.noEdit = true;
+        else if (word === '--allow-empty') opts.allowEmpty = true;
+        else unknown = unknown ?? word;
       }
+      const form = amend ? '--amend' : opts.all ? '-a' : '-mxabar';
+      if (messages > 1) return fail(`Simulyatorda ${form} bilan faqat bitta -m ishlaydi.`);
+      if (unknown !== null) {
+        if (opts.all && !unknown.startsWith('-')) return fail(`fatal: paths '${unknown} ...' with -a does not make sense`);
+        return fail(`Simulyatorda ${form} bilan "${unknown}" qo‘llab-quvvatlanmaydi. Mumkin: -a, -m "xabar", --no-edit, --allow-empty.`);
+      }
+      if (amend) return this.amendCommit(opts);
 
+      if (!opts.all && this.op && this.op.conflicts.size) return this.unmergedError();
+      const restore = this.saveIndex();
+      const blocked = opts.all && this.stageTracked();
+      if (blocked) return blocked;
+      // git kabi tartib: avval commit qiladigan narsa bormi, keyin xabar
+      if (!this.staged.size && !opts.allowEmpty && !(this.op && this.op.type === 'merge')) {
+        restore();
+        return this.nothingToCommit(opts.all);
+      }
+      const message = opts.message ?? (this.op ? this.op.message : null);
+      if (!message || !message.trim()) {
+        restore();
+        return fail(opts.message === null ? 'Xabar kiriting: git commit -m "feat: ..."' : 'Aborting commit due to empty commit message.');
+      }
+      if (this.op && this.op.type === 'rebase') {
+        this.op.remote = false; // --continue emas, foydalanuvchining o‘z commiti
+        this.op.author = null;
+      }
+      return [this.commitStaged(message)];
+    }
+
+    nothingToCommit(all) {
+      const warn = text => ({ cls: 'term-warn', text });
+      if (!all) return [warn('Hech narsa stage qilinmagan. Avval "git add ." qiling.')];
+      const mods = this.unstagedChanges();
+      if (!mods.length) return [warn('nothing to commit, working tree clean')];
+      if (mods.some(m => m.status !== 'untracked')) return [warn('no changes added to commit')];
+      return [
+        warn('nothing added to commit but untracked files present'),
+        { cls: 'term-muted', text: 'git commit -a yangi (untracked) fayllarni olmaydi: avval git add <fayl> qiling.' }
+      ];
+    }
+
+    // Index va conflict ro‘yxatini eslab qoladi: commit bo‘lmasa, -a hech narsani stage qilmagandek qoladi
+    saveIndex() {
+      const staged = [...this.staged];
+      const removed = [...this.removed];
+      const links = [...this.linkIndex];
+      const conflicts = this.op ? [...this.op.conflicts] : [];
+      return () => {
+        this.clearStaged();
+        staged.forEach(f => this.staged.add(f));
+        removed.forEach(f => this.removed.add(f));
+        links.forEach(([f, value]) => this.linkIndex.set(f, value));
+        conflicts.forEach(f => this.op.conflicts.add(f));
+      };
+    }
+
+    // git commit -a: kuzatuvdagi fayllarning o‘zgarish va o‘chirilishini stage qiladi, untracked fayllarga tegmaydi.
+    // Conflictdagi fayllar ham qo‘shiladi (git kabi, belgilari bilan bo‘lsa ham). Xato bo‘lsa qatorlarini qaytaradi
+    stageTracked() {
+      const conflicts = this.op ? [...this.op.conflicts] : [];
+      const empty = conflicts.find(f => linkId(fileIn(this.files, f)) && !this.isPopulated(f));
+      if (empty) {
+        return [
+          { cls: 'term-err', text: `error: '${empty}' does not have a commit checked out` },
+          { cls: 'term-err', text: 'fatal: updating files failed' }
+        ];
+      }
+      const changed = this.getModifiedFiles().filter(m => m.status === 'modified').map(m => m.file);
+      // "git rm --cached" qilingan fayl endi untracked: qayta qo‘shilmaydi
+      const staged = [...this.staged].filter(f => !(this.removed.has(f) && Object.hasOwn(this.files, f)));
+      if (this.op) this.op.conflicts.clear();
+      new Set([...conflicts, ...staged, ...changed]).forEach(f => this.stageFile(f));
+      return null;
+    }
+
+    // git commit --amend: HEAD o‘rniga o‘sha ota-onalar va muallif bilan yangi commit; eskisi grafikda va reflogda qoladi
+    amendCommit({ message, noEdit, allowEmpty, all }) {
+      const fail = (...texts) => texts.map(text => ({ cls: 'term-err', text }));
       const type = this.op && this.op.type;
       // cherry-pick: faqat commit kutib turganda (git dagi CHERRY_PICK_HEAD)
       if (type === 'merge' || (type === 'cherry-pick' && this.op.message)) {
@@ -3393,20 +3475,30 @@
       }
       const old = this.getCommit(this.getHeadCommitId());
       if (!old) return fail('fatal: You have nothing to amend.');
-      if (this.op && this.op.conflicts.size) return this.unmergedError();
+      if (!all && this.op && this.op.conflicts.size) return this.unmergedError();
 
+      const restore = this.saveIndex();
+      const blocked = all && this.stageTracked();
+      if (blocked) return blocked;
       const snapshot = this.stagedSnapshot();
       const parent = this.getParent(old);
       if (!allowEmpty && old.parents.length < 2 && !this.changedFiles(parent ? parent.snapshot : {}, snapshot).length) {
+        restore();
         return fail(
           'You asked to amend the most recent commit, but doing so would make',
           'it empty. You can repeat your command with --allow-empty, or you can',
           'remove the commit entirely with "git reset HEAD^".'
         );
       }
-      if (message === null && !noEdit) return fail('Xabar kiriting: git commit --amend -m "..." yoki --no-edit (muharrir bu yerda yo‘q)');
+      if (message === null && !noEdit) {
+        restore();
+        return fail('Xabar kiriting: git commit --amend -m "..." yoki --no-edit (muharrir bu yerda yo‘q)');
+      }
       if (message === null) message = old.message;
-      if (!message.trim()) return fail('Aborting commit due to empty commit message.');
+      if (!message.trim()) {
+        restore();
+        return fail('Aborting commit due to empty commit message.');
+      }
 
       const pushed = Object.values(this.tracking).some(tip => this.ancestors(tip).has(old.id));
       // Ishchi papka commitdan keyin o‘zgarmaydi
