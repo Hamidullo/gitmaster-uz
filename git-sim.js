@@ -28,7 +28,7 @@
   // Bitta repozitoriyning worktreelari shu obyektlarga birgalikda (reference orqali) ega.
   // Shuning uchun ular faqat joyida o‘zgartiriladi: reset() va clone dan boshqa joyda yangisi tayinlanmaydi
   const SHARED_FIELDS = [
-    'branches', 'branchColors', 'tags', 'annotated', 'stashes', 'commits', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees', 'submodules'
+    'branches', 'branchColors', 'tags', 'annotated', 'stashes', 'commits', 'notes', 'noteBlobs', 'remotes', 'tracking', 'trackingLog', 'upstream', 'worktrees', 'submodules'
   ];
   const REPO_FIELDS = [...WORKTREE_FIELDS, ...SHARED_FIELDS];
 
@@ -43,6 +43,47 @@
     if (id && note) repo.annotated.set(name, note);
     else repo.annotated.delete(name);
   };
+
+  // ---------- git notes ----------
+  const NOTES_REF = 'refs/notes/commits';
+  const notesRef = name => (name.startsWith('refs/notes/') ? name : name.startsWith('notes/') ? `refs/${name}` : `refs/notes/${name}`);
+  const isNotesRefName = ref => /^(?!.*(\.\.|\/\/|\/\.|@\{|\.lock(\/|$)))[^\s~^:?*[\\]+$/.test(ref) && !/[/.]$/.test(ref);
+  // Git stripspace: qator oxiridagi bo‘shliqlar, chetdagi va ketma-ket bo‘sh qatorlar olib tashlanadi
+  const stripSpace = text => text.split('\n').map(line => line.trimEnd()).join('\n').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+  // Bir xil matnning blob id si ham bir xil bo‘ladi (commit id lari kabi 7 belgi)
+  const noteBlobId = text => {
+    let h = 2166136261;
+    for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
+    return genHash(h);
+  };
+  const NOTES_USAGE = {
+    list: 'git notes [list [<object>]]',
+    add: 'git notes add [<options>] [<object>]',
+    append: 'git notes append [<options>] [<object>]',
+    edit: 'git notes edit [<object>]',
+    show: 'git notes show [<object>]',
+    copy: 'git notes copy [<options>] <from-object> <to-object>',
+    remove: 'git notes remove [<object>]',
+    prune: 'git notes prune [<options>]',
+    'get-ref': 'git notes get-ref'
+  };
+  const MESSAGE_OPTS = {
+    '-m': 'message', '--message': 'message', '-F': 'file', '--file': 'file', '-C': 'reuse', '--reuse-message': 'reuse',
+    '--allow-empty': 'allowEmpty', '--stripspace': 'stripspace'
+  };
+  const NOTES_OPTS = {
+    list: {},
+    add: { ...MESSAGE_OPTS, '-f': 'force', '--force': 'force' },
+    append: MESSAGE_OPTS,
+    edit: MESSAGE_OPTS,
+    show: {},
+    copy: { '-f': 'force', '--force': 'force' },
+    remove: { '--ignore-missing': 'ignoreMissing' },
+    prune: { '-n': 'dryRun', '--dry-run': 'dryRun', '-v': 'verbose', '--verbose': 'verbose' },
+    'get-ref': {}
+  };
+  const VALUE_OPTS = ['message', 'file', 'reuse'];
+  const isNotesSpec = arg => /(^\+?|:)refs\/notes(\/|$)/.test(arg);
 
   const EMAILS = { Siz: 'siz@loyiha.uz', Hamkasb: 'hamkasb@loyiha.uz' };
 
@@ -798,6 +839,8 @@
       this.module = null; // shu repozitoriy submodule bo‘lsa, uning nomi
       this.stashes = [];
       this.stashCount = 0;
+      this.notes = new Map(); // notes reflari: ref -> Map(commit id -> matn)
+      this.noteBlobs = new Map(); // blob id -> matn (git notes add -C)
       this.op = null; // conflict sabab to‘xtagan amal: { type: 'merge' | 'revert' | 'rebase' | 'cherry-pick', conflicts, ... }
       this.bisect = null; // { orig, bad, good, skip, expected, log } — git bisect davom etayotgan bo‘lsa
       this.reflog = [
@@ -926,6 +969,8 @@
             { cls: 'term-muted', text: '  git tag [-d] <nom> [hash]  — tag qo‘yish / o‘chirish' },
             { cls: 'term-muted', text: '  git describe [--tags|--all] [--long] [--dirty] [--always] [rev] — eng yaqin tag bo‘yicha nom' },
             { cls: 'term-muted', text: '  git describe --contains <rev> — commit qaysi tag (versiya) ichiga kirgan' },
+            { cls: 'term-muted', text: '  git notes [list] | add [-f] -m "matn" [rev] | append | show | copy | remove — commitga izoh' },
+            { cls: 'term-muted', text: '  git notes --ref=<nom> ... | git log --notes=<nom> — alohida notes ref' },
             { cls: 'term-muted', text: '  teammate [fayl] ["matn"] [--branch nom] — hamkasb nomidan origin ga commit (Git buyrug‘i emas)' },
             { cls: 'term-muted', text: '  git clone [-b branch] [-o remote] <url> [papka] — serverdan yangi nusxa olish' },
             { cls: 'term-muted', text: '  git clone --recurse-submodules <url> — submodulelari bilan birga clone qilish' },
@@ -1624,14 +1669,30 @@
           return { lines: this.tagCommand(args.slice(1)) };
         }
 
+        case 'notes': // -m "" yo‘qolmasligi uchun qayta ajratiladi
+          return { lines: this.notesCommand(this.tokenize(input.slice(3).trim(), true).slice(1)) };
+
         case 'log': {
           const range = args.find((a, i) => i > 0 && !a.startsWith('-') && a.includes('..'));
           const shown = range ? this.resolveRange(range) : this.commits;
           if (!shown) return { lines: [{ cls: 'term-err', text: `fatal: ambiguous argument '${range}': unknown revision` }] };
           if (!shown.length) return { lines: [{ cls: 'term-muted', text: `(${range} oralig‘ida commit yo‘q)` }] };
           const rev = [...shown].reverse();
-          const lines = rev.map(c => ({ cls: '', text: `* ${c.id}${this.refLabel(c.id)} ${c.message}` }));
-          return { lines };
+          const oneline = args.includes('--oneline');
+          const notes = { byDefault: null, extra: [] };
+          // Note ga oid notanish opsiya jim o‘tkazib yuborilmaydi
+          const unknown = args.slice(1).find(a => !this.parseNotesFlag(a, notes) && /^--(no-)?(show-|standard-)?note/.test(a));
+          if (unknown) return { lines: this.unsupportedOption('log', unknown) };
+          const { refs, warnings } = this.displayedNotes(notes, oneline);
+          const lines = rev.flatMap((c, i) => {
+            const note = this.noteLines(c.id, refs, oneline);
+            return [
+              { cls: '', text: `* ${c.id}${this.refLabel(c.id)} ${c.message}` },
+              ...note,
+              ...(note.length && !oneline && i < rev.length - 1 ? [{ cls: '', text: '' }] : [])
+            ];
+          });
+          return { lines: [...warnings, ...lines] };
         }
 
         case 'show':
@@ -1694,10 +1755,12 @@
       let oneline = false;
       const objects = []; // { commit } yoki { rev, path }
       const paths = [];
+      const notes = { byDefault: null, extra: [] };
       let onlyPaths = false;
       for (const arg of args) {
         if (onlyPaths) paths.push(arg);
         else if (arg === '--') onlyPaths = true;
+        else if (this.parseNotesFlag(arg, notes)) continue;
         else if (arg === '--oneline') oneline = true;
         else if (arg === '-s' || arg === '--no-patch') { formats.clear(); formats.add('none'); }
         else if (arg === '--stat' || arg === '--name-only') formats.add(arg);
@@ -1717,6 +1780,7 @@
       }
       if (!objects.length) objects.push({ commit: this.resolveRev('HEAD') });
 
+      const { refs, warnings } = this.displayedNotes(notes, oneline);
       const lines = [];
       const seen = new Set();
       for (const { commit, rev, path } of objects) {
@@ -1724,14 +1788,14 @@
         if (commit) {
           if (seen.has(commit.id)) continue;
           seen.add(commit.id);
-          block = this.showCommit(commit, formats, oneline, paths);
+          block = this.showCommit(commit, formats, oneline, paths, refs);
         } else {
           block = this.showObject(rev, path);
         }
         if (block.length && lines.length && commit && !oneline) lines.push({ cls: '', text: '' });
         lines.push(...block);
       }
-      return lines;
+      return [...warnings, ...lines];
     }
 
     // git show <rev>:<fayl>
@@ -1750,7 +1814,7 @@
       return [{ cls: 'term-err', text: `fatal: path '${path}' ${reason} '${rev}'` }];
     }
 
-    showCommit(commit, formats, oneline, paths) {
+    showCommit(commit, formats, oneline, paths, noteRefs) {
       const snaps = commit.parents.length ? commit.parents.map((_, i) => this.getParent(commit, i + 1).snapshot) : [{}];
       const isMerge = commit.parents.length > 1;
       const wanted = f => !paths.length || paths.includes(f);
@@ -1781,6 +1845,7 @@
             { cls: '', text: '' },
             ...commit.message.split('\n').map(text => ({ cls: '', text: `    ${text}` }))
           ];
+      head.push(...this.noteLines(commit.id, noteRefs, oneline));
       const gap = !formats.has('none') && (isMerge || (!oneline && body.length));
       return [...head, ...(gap ? [{ cls: '', text: '' }] : []), ...body];
     }
@@ -2650,6 +2715,243 @@
       return [{ cls: 'term-ok', text: `Tag yaratildi: ${name} → ${target.id}` }];
     }
 
+    // ---------- git notes ----------
+    // log/show opsiyasi: --notes[=<ref>], --no-notes. Boshqa opsiya bo‘lsa false
+    parseNotesFlag(arg, notes) {
+      const [, show, ref] = arg.match(/^--(show-)?notes(?:=(.*))?$/) || [];
+      if (ref !== undefined) {
+        notes.extra.push(notesRef(ref));
+        if (show) notes.byDefault = true; // Git: --show-notes=<ref> asosiy refni ham ko‘rsatadi
+      } else if (arg === '--notes' || arg === '--show-notes') notes.byDefault = true;
+      else if (arg === '--no-notes') Object.assign(notes, { byDefault: false, extra: [] });
+      else return false;
+      return true;
+    }
+
+    // Qaysi notes reflari ko‘rsatiladi: asosiysi (--oneline da faqat --notes bilan) birinchi turadi
+    displayedNotes({ byDefault, extra }, oneline) {
+      const useDefault = byDefault ?? (!oneline && !extra.length);
+      const refs = [...new Set([...(useDefault ? [NOTES_REF] : []), ...extra])];
+      const warnings = extra.filter(ref => !this.notes.has(ref))
+        .map(ref => ({ cls: 'term-warn', text: `warning: notes ref ${ref} is invalid` }));
+      return { refs, warnings };
+    }
+
+    noteLines(id, refs, oneline) {
+      return refs.flatMap(ref => {
+        const text = this.notes.get(ref)?.get(id);
+        if (text === undefined) return [];
+        const title = ref === NOTES_REF ? 'Notes:' : `Notes (${ref.slice('refs/notes/'.length)}):`;
+        const block = [title, ...splitLines(text).map(line => `    ${line}`)];
+        return (oneline ? [...block, ''] : ['', ...block]).map(line => ({ cls: '', text: line }));
+      });
+    }
+
+    // Note yozadi (text = null bo‘lsa o‘chiradi). Xato bo‘lsa uning qatorini qaytaradi
+    setNote(ref, id, text) {
+      let entries = this.notes.get(ref);
+      if (text === null) {
+        entries?.delete(id);
+        return null;
+      }
+      if (!entries) {
+        const fail = why => ({ cls: 'term-err', text: `fatal: update_ref failed for ref '${ref}': ${why}` });
+        if (!isNotesRefName(ref)) return fail(`refusing to update ref with bad name '${ref}'`);
+        const other = [...this.notes.keys()].find(k => k.startsWith(`${ref}/`) || ref.startsWith(`${k}/`));
+        if (other) return fail(`cannot lock ref '${ref}': '${other}' exists; cannot create '${ref}'`);
+        entries = new Map();
+        this.notes.set(ref, entries);
+      }
+      entries.set(id, text);
+      this.noteBlobs.set(noteBlobId(text), text);
+      return null;
+    }
+
+    // git notes uchun <object>: faqat commit
+    noteTarget(name, severity = 'fatal') {
+      const error = text => ({ error: [{ cls: 'term-err', text }] });
+      if (name.includes(':') || name.includes('^{')) return error(`error: simulyatorda note faqat commitga qo‘yiladi, "${name}" qo‘llab-quvvatlanmaydi.`);
+      if (!Object.hasOwn(this.branches, name) && Object.hasOwn(this.tags, name) && this.annotated.has(name)) {
+        return error(`error: simulyatorda annotated tag obyektiga note qo‘yilmaydi. Uning commiti uchun: ${name}~0`);
+      }
+      const commit = this.resolveRev(name);
+      if (commit) return { commit };
+      return error(severity === 'fatal' ? `fatal: failed to resolve '${name}' as a valid ref.` : `error: Failed to resolve '${name}' as a valid ref.`);
+    }
+
+    // git notes [--ref <nom>] [list|add|append|copy|edit|show|remove|prune|get-ref] ...
+    notesCommand(args) {
+      const err = text => [{ cls: 'term-err', text }];
+      let ref = NOTES_REF;
+      let i = 0;
+      for (; i < args.length && args[i].startsWith('-') && args[i] !== '--'; i++) {
+        if (args[i] === '--no-ref') ref = NOTES_REF;
+        else if (args[i].startsWith('--ref=')) ref = notesRef(args[i].slice(6));
+        else if (args[i] === '--ref') {
+          if (++i === args.length) return err("error: option `ref' requires a value");
+          ref = notesRef(args[i]);
+        } else return this.unsupportedOption('notes', args[i]);
+      }
+      // "git notes -- x" da x subcommand hisoblanmaydi
+      const dashed = args[i] === '--';
+      if (dashed) i++;
+      const sub = args[i++] ?? 'list';
+      if (sub === 'merge') return err('error: simulyatorda "git notes merge" qo‘llab-quvvatlanmaydi.');
+      if ((dashed && i <= args.length) || !Object.hasOwn(NOTES_OPTS, sub)) {
+        return [...err(`error: unknown subcommand: \`${sub}'`), ...err('usage: git notes [--ref <notes-ref>] [list [<object>]]')];
+      }
+
+      const known = NOTES_OPTS[sub];
+      const opts = new Set();
+      const parts = []; // -m, -F, -C matnlari, yozilgan tartibda
+      const names = [];
+      const rest = args.slice(i);
+      for (let k = 0; k < rest.length; k++) {
+        const arg = rest[k];
+        if (arg === '--') {
+          names.push(...rest.slice(k + 1));
+          break;
+        }
+        if (!arg.startsWith('-') || arg === '-') {
+          names.push(arg);
+          continue;
+        }
+        // "--message=x", "-mx" va "-fm x" ko‘rinishlari
+        let flag = arg;
+        let value;
+        if (arg.startsWith('--')) {
+          const eq = arg.indexOf('=');
+          if (eq > 0) [flag, value] = [arg.slice(0, eq), arg.slice(eq + 1)];
+        } else {
+          flag = arg.slice(0, 2);
+          const tail = arg.slice(2);
+          if (tail) {
+            if (VALUE_OPTS.includes(known[flag])) value = tail;
+            else if (Object.hasOwn(known, flag)) rest.splice(k + 1, 0, `-${tail}`);
+          }
+        }
+        const opt = Object.hasOwn(known, flag) ? known[flag] : null;
+        if (!opt || (value !== undefined && !VALUE_OPTS.includes(opt))) return this.unsupportedOption(`notes ${sub}`, arg);
+        if (!VALUE_OPTS.includes(opt)) {
+          opts.add(opt);
+          continue;
+        }
+        if (value === undefined) value = rest[++k];
+        if (value === undefined) return err(`error: ${flag.startsWith('--') ? `option \`${flag.slice(2)}'` : `switch \`${flag[1]}'`} requires a value`);
+        if (opt === 'message') parts.push({ text: value, strip: true });
+        else if (opt === 'file') {
+          if (value === '-') return this.unsupportedOption(`notes ${sub}`, '-F -');
+          const path = this.linkPath(value);
+          const text = fileIn(this.files, path);
+          if (text === undefined || linkId(text)) return err(`fatal: could not open or read '${value}': No such file or directory`);
+          parts.push({ text: String(text), strip: true });
+        } else {
+          if (this.noteBlobs.has(value)) parts.push({ text: this.noteBlobs.get(value) });
+          else if (value.includes(':')) return err(`error: simulyatorda -C faqat note blob id sini oladi (git notes list), "${value}" qo‘llab-quvvatlanmaydi.`);
+          else if (this.resolveRev(value)) return err(`fatal: cannot read note data from non-blob object '${value}'.`);
+          else return err(`fatal: failed to resolve '${value}' as a valid ref.`);
+        }
+      }
+
+      const max = { copy: 2, remove: Infinity, prune: 0, 'get-ref': 0 }[sub] ?? 1;
+      if (names.length > max || (sub === 'copy' && !names.length)) {
+        return [...err(`error: too ${names.length > max ? 'many' : 'few'} arguments`), ...err(`usage: ${NOTES_USAGE[sub]}`)];
+      }
+
+      const muted = text => ({ cls: 'term-muted', text });
+      const entries = this.notes.get(ref) || new Map();
+      const noNote = id => err(`error: no note found for object ${id}.`);
+      const exists = (verb, id) => err(`error: Cannot ${verb} notes. Found existing notes for object ${id}. Use '-f' to overwrite existing notes`);
+      const overwriting = id => ({ cls: 'term-warn', text: `Overwriting existing notes for object ${id}` });
+      const flag = ref === NOTES_REF ? '' : ` --notes=${ref.slice('refs/notes/'.length)}`;
+      const logHint = name => `git log${flag} yoki git show${flag} ${name}`;
+
+      if (sub === 'get-ref') return [{ cls: '', text: ref }];
+      // Simulyatorda commit obyektlari o‘chirilmaydi, shuning uchun egasiz note qolmaydi
+      if (sub === 'prune') return [muted('Tozalanadigan note yo‘q: note bog‘langan commitlar repozitoriyda turibdi.')];
+      if (sub === 'list' && !names.length) {
+        return [...entries.keys()].sort().map(id => ({ cls: '', text: `${noteBlobId(entries.get(id))} ${id}` }));
+      }
+
+      if (sub === 'remove') {
+        const targets = names.length ? names : ['HEAD'];
+        const gone = new Set();
+        let failed = false;
+        const lines = targets.map(name => {
+          const { commit, error } = this.noteTarget(name, 'error');
+          if (error) {
+            failed = true;
+            return error[0];
+          }
+          if (entries.has(commit.id) && !gone.has(commit.id)) {
+            gone.add(commit.id);
+            return { cls: 'term-warn', text: `Removing note for object ${name}` };
+          }
+          if (!opts.has('ignoreMissing')) failed = true;
+          return { cls: opts.has('ignoreMissing') ? 'term-warn' : 'term-err', text: `Object ${name} has no note` };
+        });
+        // Git kabi: bitta xato bo‘lsa, hech biri o‘chirilmaydi
+        if (!failed) gone.forEach(id => this.setNote(ref, id, null));
+        else if (gone.size) lines.push(muted('Xato borligi uchun hech qaysi note o‘chirilmadi.'));
+        return lines;
+      }
+
+      if (sub === 'copy') {
+        const from = this.noteTarget(names[0]);
+        if (from.error) return from.error;
+        const to = this.noteTarget(names[1] ?? 'HEAD');
+        if (to.error) return to.error;
+        const lines = [];
+        if (entries.has(to.commit.id)) {
+          if (!opts.has('force')) return exists('copy', to.commit.id);
+          lines.push(overwriting(to.commit.id));
+        }
+        if (!entries.has(from.commit.id)) return [...lines, ...err(`error: missing notes on source object ${from.commit.id}. Cannot copy.`)];
+        const failed = this.setNote(ref, to.commit.id, entries.get(from.commit.id));
+        return [...lines, failed || muted(`Note nusxalandi: ${logHint(names[1] ?? 'HEAD')} da ko‘rinadi.`)];
+      }
+
+      // Git bu ogohlantirishni <object> ni tekshirishdan oldin chiqaradi
+      const lines = [];
+      if (sub === 'edit' && parts.length) {
+        lines.push(
+          { cls: 'term-warn', text: "The -m/-F/-c/-C options have been deprecated for the 'edit' subcommand." },
+          { cls: 'term-warn', text: "Please use 'git notes add -f -m/-F/-c/-C' instead." }
+        );
+      }
+      const name = names[0] ?? 'HEAD';
+      const { commit, error } = this.noteTarget(name);
+      if (error) return [...lines, ...error];
+      const { id } = commit;
+      const old = entries.get(id);
+      if (sub === 'list') return old === undefined ? noNote(id) : [{ cls: '', text: noteBlobId(old) }];
+      if (sub === 'show') return old === undefined ? noNote(id) : splitLines(old).map(text => ({ cls: '', text }));
+
+      if (sub === 'add' && old !== undefined) {
+        if (opts.has('force')) lines.push(overwriting(id));
+        else if (parts.length) return exists('add', id);
+      }
+      if (!parts.length) {
+        return [...lines, ...err(`Xabar kiriting: git notes ${sub === 'append' ? 'append' : 'add -f'} -m "izoh"${names.length ? ` ${name}` : ''} (simulyatorda muharrir yo‘q)`)];
+      }
+      // Git har bir -m/-F dan keyin butun matnni tozalaydi, -C dan keyin esa yo‘q. Oxirgisida bir marta tozalash shu natijani beradi
+      const cut = parts.map(part => !!part.strip).lastIndexOf(true) + 1;
+      const join = (all, next) => (all ? `${all}\n\n${next}` : next);
+      let text = parts.slice(cut).reduce((all, part) => join(all, part.text), stripSpace(parts.slice(0, cut).map(part => part.text).join('\n\n')));
+      if (sub === 'append' && old) text = text ? `${old}\n\n${text}` : old;
+      if (!text && !opts.has('allowEmpty')) {
+        this.setNote(ref, id, null);
+        return [...lines, { cls: 'term-warn', text: `Removing note for object ${id}` }];
+      }
+      const failed = this.setNote(ref, id, text);
+      if (failed) return [...lines, failed];
+      return [...lines, muted(`Note saqlandi: ${logHint(name)} da ko‘rinadi. Rebase yoki cherry-pick qilingan yangi commitga o‘tmaydi.`)];
+    }
+
+    notesSyncError(command) {
+      return [{ cls: 'term-err', text: `error: simulyatorda "git ${command}" notes reflarini (refs/notes/*) qo‘llab-quvvatlamaydi: note faqat shu repozitoriyda qoladi.` }];
+    }
+
     // Lokal branch yoki remote/branch turgan commit
     branchTip(name) {
       if (Object.hasOwn(this.branches, name)) return this.branches[name];
@@ -3490,6 +3792,8 @@
           modules: new Map(),
           module: null,
           stashes: [],
+          notes: new Map(), // Git kabi: clone notes larni olib kelmaydi
+          noteBlobs: new Map(),
           op: null,
           bisect: null,
           reflog: [{ head: headId, action: `clone: from ${url}` }],
@@ -5089,6 +5393,7 @@
     }
 
     fetchCommand(args) {
+      if (args.some(isNotesSpec)) return this.notesSyncError('fetch');
       const { error, opts, names } = this.parseRemoteArgs('fetch', args, { '--prune': 'prune', '-p': 'prune', '--all': 'all' });
       if (error) return error;
       if (opts.includes('all') && names.length) {
@@ -5129,6 +5434,7 @@
     }
 
     pullCommand(args) {
+      if (args.some(isNotesSpec)) return this.notesSyncError('pull');
       const { error, opts, names } = this.parseRemoteArgs('pull', args, {
         '--rebase': 'rebase', '-r': 'rebase', '--no-rebase': 'merge', '--ff-only': 'ff-only', '--no-ff': 'no-ff'
       });
@@ -5247,6 +5553,7 @@
     }
 
     pushCommand(args) {
+      if (args.some(isNotesSpec)) return this.notesSyncError('push');
       const { error, opts, names } = this.parseRemoteArgs('push', args, {
         '-u': 'upstream', '--set-upstream': 'upstream', '-f': 'force', '--force': 'force',
         '--force-with-lease': 'lease', '-d': 'delete', '--delete': 'delete', '--tags': 'tags'

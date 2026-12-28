@@ -598,7 +598,7 @@
       </div>
 
       <div class="quick-cmds">
-        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git remote -v', 'git clone https://github.com/jamoa/blog.git', 'git worktree list', 'git submodule add https://github.com/jamoa/ui.git libs/ui', 'git log', 'git show', 'git describe --tags', 'git blame README.md', 'git grep -n "Loyiha"', 'git archive -o loyiha.zip HEAD', 'git clean -n', 'git reflog', 'help']
+        ${['touch app.js', 'git status', 'git add .', 'git commit -m "feat: yangi"', 'git switch -c feat/login', 'git switch main', 'git merge feat/login', 'git stash', 'git stash pop', 'teammate', 'git fetch', 'git pull', 'git push', 'git remote -v', 'git clone https://github.com/jamoa/blog.git', 'git worktree list', 'git submodule add https://github.com/jamoa/ui.git libs/ui', 'git log', 'git show', 'git describe --tags', 'git blame README.md', 'git grep -n "Loyiha"', 'git archive -o loyiha.zip HEAD', 'git notes add -m "Tekshirildi"', 'git clean -n', 'git reflog', 'help']
           .map(cmd => `<button class="quick-cmd-chip" data-quick-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button>`).join('')}
       </div>
 

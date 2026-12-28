@@ -38,7 +38,7 @@ Qo'llab-quvvatlanadigan buyruqlar:
 | Branch | `git branch`, `switch`, `checkout`, `merge`, `rebase`, `cherry-pick`, `worktree` |
 | Bekor qilish | `git reset`, `revert`, `stash`, `clean` |
 | Remote | `git clone`, `remote`, `fetch`, `pull`, `push`, `submodule`, `teammate` |
-| Tarix | `git log`, `show`, `blame`, `grep`, `archive`, `reflog`, `tag`, `describe`, `bisect` |
+| Tarix | `git log`, `show`, `notes`, `blame`, `grep`, `archive`, `reflog`, `tag`, `describe`, `bisect` |
 
 `merge`, `rebase`, `revert` va `cherry-pick` conflictda to'xtaydi. Faylni to'g'rilab `git add` qiling, keyin `--continue` bilan davom eting yoki `--abort` bilan bekor qiling.
 
@@ -60,6 +60,7 @@ Haqiqiy Git'dan farqlari:
 - `git fetch` va `git pull` taglarni olib kelmaydi, ular faqat `git clone` bilan keladi. `git show` annotated tagning xabarini chiqarmaydi, `git describe --all` esa `stash` va `bisect` reflarini hisobga olmaydi.
 - `git grep` da backreference (`\1`), `--and`, `--or`, `--not`, `--all-match` va `rev:papka` yo'q, juda og'ir namuna esa rad etiladi. `--recurse-submodules` faqat ishchi papka va `--cached` bilan ishlaydi.
 - `git archive` yozgan fayl haqiqiy zip/tar emas, nomlar ro'yxati yozilgan matn: uni faqat `tar -tf` va `unzip -l` bilan ko'rish mumkin, ochib bo'lmaydi. `export-subst`, `[attr]` makrolari, `--remote`, `--exec`, `--mtime`, `--add-virtual-file`, `:!` kabi yo'l sehri va `^{tree}` yo'q.
+- `git notes` da muharrir (`-e`, `-c`, xabarsiz `add`/`edit`), `merge`, `--stdin`, `--separator`, `--no-stripspace` va `-F -` yo'q, `-C` faqat note blob id sini oladi. Note faqat commitga qo'yiladi (annotated tag obyekti, blob va tree ga emas). `refs/notes/*` ni `push`, `fetch`, `pull` qilib bo'lmaydi. Note tarixi alohida commit sifatida saqlanmaydi, shuning uchun `git log --all` uni ko'rsatmaydi.
 - `git log` va grafik tashlab ketilgan commitlarni ham ko'rsatadi. Grafikda ular xira va uzuq chiziqli.
 - `git clone` yangi papkani joriy papka ichida emas, uning yonida ochadi. Bo'sh repozitoriyni clone qilib bo'lmaydi.
 - `git worktree` ham papkani faqat yonma-yon ochadi. Bitta branchni ikki worktreeda ochib bo'lmaydi (`-f` va `--ignore-other-worktrees` yo'q), turgan papkangizni o'chirish uchun avval `cd` bilan undan chiqing.
