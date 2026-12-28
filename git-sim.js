@@ -952,6 +952,7 @@
             { cls: 'term-muted', text: '  git clean -n | -f [-d] [-x|-X] — untracked fayllarni ko‘rish / o‘chirish' },
             { cls: 'term-muted', text: '  git check-ignore [-v] <f>  — fayl ignore qilinganmi, qaysi qoida sabab' },
             { cls: 'term-muted', text: '  git commit -m "xabar"      — commit yaratish' },
+            { cls: 'term-muted', text: '  git commit --amend -m | --no-edit — oxirgi commitni qayta yozish' },
             { cls: 'term-muted', text: '  git branch [nom [hash] | -d nom] — branch ro‘yxati / yaratish / o‘chirish' },
             { cls: 'term-muted', text: '  git branch -r | -a         — remote dagi / barcha branchlar' },
             { cls: 'term-muted', text: '  git switch [-c] <branch> [hash]   — branchga o‘tish / yangi ochish' },
@@ -1234,6 +1235,15 @@
           return { lines: this.checkIgnoreCommand(args.slice(1)) };
 
         case 'commit': {
+          const words = this.tokenize(input.slice(3).trim(), true).slice(1);
+          // -m "--amend" bayroq emas, xabar
+          let isMessage = false;
+          const amend = words.some(word => {
+            const skip = isMessage;
+            isMessage = !skip && /^-[a-z]*m$/.test(word);
+            return !skip && word === '--amend';
+          });
+          if (amend) return { lines: this.amendCommit(words) };
           const mIdx = args.indexOf('-m');
           const msg = mIdx !== -1 ? args[mIdx + 1] : (this.op ? this.op.message : null);
           if (!msg) {
@@ -3317,8 +3327,8 @@
 
     // Commit yaratadi, HEAD ni suradi va fayllarni moslaydi.
     // remote: hamkasb commiti yoki pull yaratgan merge (missiyalar uni foydalanuvchi ishi deb hisoblamaydi)
-    // author: rebase va cherry-pick asl muallifni saqlaydi (op.author), qolgan hammasi foydalanuvchiniki
-    addCommit(message, parents, snapshot, remote = Boolean(this.op && this.op.remote)) {
+    // author: rebase, cherry-pick va amend asl muallifni saqlaydi, qolgan hammasi foydalanuvchiniki
+    addCommit(message, parents, snapshot, remote = Boolean(this.op && this.op.remote), author = (this.op && this.op.author) || 'Siz') {
       const rebasing = this.op && this.op.type === 'rebase' ? this.op : null;
       const branch = (rebasing && rebasing.branch) || (this.detached ? 'detached' : this.head);
       const id = genHash(this.counter++);
@@ -3330,7 +3340,7 @@
         lane: rebasing ? rebasing.lane : this.computeLane(branch),
         snapshot: { ...snapshot },
         time: now(),
-        author: (this.op && this.op.author) || 'Siz',
+        author,
         ...(remote && { remote })
       });
       this.moveTree(snapshot);
@@ -3355,6 +3365,63 @@
       if (type === 'cherry-pick' && !this.op.todo.length) this.op = null;
       this.reflog.unshift({ head: id, action: `commit${type ? ` (${type})` : ''}: ${message}` });
       return { cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` };
+    }
+
+    // git commit --amend: HEAD o‘rniga o‘sha ota-onalar va muallif bilan yangi commit; eskisi grafikda va reflogda qoladi
+    amendCommit(words) {
+      const fail = (...texts) => texts.map(text => ({ cls: 'term-err', text }));
+      let message = null;
+      let noEdit = false;
+      let allowEmpty = false;
+      for (let i = 0; i < words.length; i++) {
+        const word = words[i];
+        if (word === '-m') {
+          if (i + 1 === words.length) return fail('error: switch `m\' requires a value');
+          if (message !== null) return fail('Simulyatorda --amend bilan faqat bitta -m ishlaydi.');
+          message = words[++i].trimEnd();
+        } else if (word === '--no-edit') noEdit = true;
+        else if (word === '--allow-empty') allowEmpty = true;
+        else if (word !== '--amend') {
+          return fail(`Simulyatorda --amend bilan "${word}" qo‘llab-quvvatlanmaydi. Mumkin: -m "xabar", --no-edit, --allow-empty.`);
+        }
+      }
+
+      const type = this.op && this.op.type;
+      // cherry-pick: faqat commit kutib turganda (git dagi CHERRY_PICK_HEAD)
+      if (type === 'merge' || (type === 'cherry-pick' && this.op.message)) {
+        return fail(`fatal: You are in the middle of a ${type} -- cannot amend.`);
+      }
+      const old = this.getCommit(this.getHeadCommitId());
+      if (!old) return fail('fatal: You have nothing to amend.');
+      if (this.op && this.op.conflicts.size) return this.unmergedError();
+
+      const snapshot = this.stagedSnapshot();
+      const parent = this.getParent(old);
+      if (!allowEmpty && old.parents.length < 2 && !this.changedFiles(parent ? parent.snapshot : {}, snapshot).length) {
+        return fail(
+          'You asked to amend the most recent commit, but doing so would make',
+          'it empty. You can repeat your command with --allow-empty, or you can',
+          'remove the commit entirely with "git reset HEAD^".'
+        );
+      }
+      if (message === null && !noEdit) return fail('Xabar kiriting: git commit --amend -m "..." yoki --no-edit (muharrir bu yerda yo‘q)');
+      if (message === null) message = old.message;
+      if (!message.trim()) return fail('Aborting commit due to empty commit message.');
+
+      const pushed = Object.values(this.tracking).some(tip => this.ancestors(tip).has(old.id));
+      // Ishchi papka commitdan keyin o‘zgarmaydi
+      const files = this.files;
+      this.files = { ...files };
+      // Hamkasb commitining faqat xabarini o‘zgartirish uni foydalanuvchi ishiga aylantirmaydi
+      const id = this.addCommit(message, [...old.parents], snapshot, Boolean(old.remote && !this.staged.size), old.author);
+      this.files = files;
+      this.clearStaged();
+      // rebase davom etadi (op.message tegilmaydi: git kabi keyin stage qilingani o‘sha xabar bilan commit bo‘ladi)
+      if (type === 'revert' || (type === 'cherry-pick' && !this.op.todo.length)) this.op = null;
+      this.reflog.unshift({ head: id, action: `commit (amend): ${message}` });
+      const lines = [{ cls: 'term-ok', text: `[${this.detached ? 'detached' : this.head} ${id}] ${message}` }];
+      if (pushed) lines.push({ cls: 'term-muted', text: 'Eski commit serverda bor: oddiy git push rad etiladi (o‘z branchingizda git push --force).' });
+      return lines;
     }
 
     // ---------- merge va rebase (pull ham shulardan foydalanadi) ----------
