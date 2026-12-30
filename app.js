@@ -135,6 +135,16 @@
     toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
   }
 
+  function icon(name) {
+    return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  }
+
+  // Bosqich rangi: styles.css dagi --lane-1..6 (ikkala mavzuda ham kontrasti yetarli)
+  function laneStyle(tier) {
+    const i = getCurriculum().findIndex(x => x.id === tier.id);
+    return `--lane:var(--lane-${(Math.max(i, 0) % 6) + 1})`;
+  }
+
   function escapeHtml(str) {
     return String(str)
       .replace(/&/g, '&amp;')
@@ -191,13 +201,15 @@
 
     document.querySelectorAll('.lang-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.lang === currentLang);
+      btn.setAttribute('aria-pressed', String(btn.dataset.lang === currentLang));
     });
   }
 
   // --- Theme ---
   function applyTheme(theme) {
     document.documentElement.setAttribute('data-theme', theme);
-    themeIcon.textContent = theme === 'dark' ? '☀' : '☾';
+    themeIcon.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#101a1c' : '#f5f8f7');
     try { localStorage.setItem(THEME_KEY, theme); } catch {}
   }
 
@@ -221,16 +233,18 @@
     updateProgressUI();
     document.querySelectorAll('.nav-tool-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.view === currentView);
+      if (btn.dataset.view === currentView) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
     });
 
     sidebarCurriculum.innerHTML = getCurriculum().map(tier => {
       const doneCount = tier.lessons.filter(l => completed.has(l.id)).length;
       const isCollapsed = collapsedTiers.has(tier.id);
       return `
-        <div class="tier-group ${isCollapsed ? 'collapsed' : ''}" data-tier="${tier.id}">
-          <button class="tier-header-btn" data-toggle-tier="${tier.id}">
+        <div class="tier-group ${isCollapsed ? 'collapsed' : ''}" data-tier="${tier.id}" style="${laneStyle(tier)}">
+          <button class="tier-header-btn" data-toggle-tier="${tier.id}" aria-expanded="${!isCollapsed}">
             <span class="tier-header-left">
-              <span class="tier-dot" style="background:${tier.color}"></span>
+              <span class="tier-chevron">${icon('chevron')}</span>
               <span class="tier-title-short">${escapeHtml(tier.shortTitle)}</span>
             </span>
             <span class="tier-count">${doneCount}/${tier.lessons.length}</span>
@@ -240,8 +254,8 @@
               const isDone = completed.has(l.id);
               const isActive = currentView === 'lesson' && currentLessonId === l.id;
               return `
-                <button class="lesson-nav-btn ${isDone ? 'done' : ''} ${isActive ? 'active' : ''}" data-open-lesson="${l.id}">
-                  <span class="lesson-check">✓</span>
+                <button class="lesson-nav-btn ${isDone ? 'done' : ''} ${isActive ? 'active' : ''}" data-open-lesson="${l.id}"${isActive ? ' aria-current="page"' : ''}>
+                  <span class="lesson-check">${icon('check')}</span>
                   <span>${escapeHtml(l.title)}</span>
                 </button>
               `;
@@ -261,7 +275,9 @@
   }
 
   function closeMobileSidebar() {
+    const hadFocus = sidebar.classList.contains('open') && sidebar.contains(document.activeElement);
     sidebar.classList.remove('open');
+    if (hadFocus) document.getElementById('mobileMenuBtn').focus();
     sidebarOverlay.classList.remove('show');
   }
 
@@ -277,7 +293,7 @@
     } else if (view === 'lesson' && lessonId) {
       const item = getFlatLessons().find(l => l.id === lessonId);
       if (item) {
-        setBreadcrumb(`${item.tier.level} · ${item.title}`);
+        setBreadcrumb(item.title);
         renderLesson(item);
       }
     } else if (view === 'playground') {
@@ -306,33 +322,29 @@
     const pct = total ? Math.round((done / total) * 100) : 0;
     const nextLesson = lessons.find(l => !completed.has(l.id)) || lessons[0];
 
+    const allDone = done === total;
+
     mainContent.innerHTML = `
       <section class="hero">
-        <div class="hero-badge">${t('heroBadge')}</div>
-        <h1>${t('heroTitle')}</h1>
-        <p>${t('heroDesc')}</p>
-        <div class="hero-actions">
-          <button class="btn btn-primary" data-open-lesson="${nextLesson.id}">
-            ${done > 0 && done < total ? t('heroContinue') : done === total ? t('heroRepeat') : t('heroStart')}
-          </button>
-          <button class="btn btn-secondary" data-go-view="playground">${t('heroOpenSim')}</button>
+        <div class="hero-text">
+          <h1>${t('heroTitle')}</h1>
+          <p>${t('heroDesc')}</p>
+          <dl class="hero-facts">
+            <div><dt>${t('statDone')}</dt><dd>${done}/${total}</dd></div>
+            <div><dt>${t('statPct')}</dt><dd>${pct}%</dd></div>
+            <div><dt>${t('statRank')}</dt><dd>${escapeHtml(getRank(pct))}</dd></div>
+          </dl>
         </div>
-        <div class="hero-stats">
-          <div class="stat-card">
-            <div class="stat-value">${done}/${total}</div>
-            <div class="stat-label">${t('statDone')}</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${pct}%</div>
-            <div class="stat-label">${t('statPct')}</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${t('statStagesVal')}</div>
-            <div class="stat-label">${t('statStages')}</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value">${escapeHtml(getRank(pct))}</div>
-            <div class="stat-label">${t('statRank')}</div>
+        <div class="next-up" style="${laneStyle(nextLesson.tier)}">
+          <p class="next-up-label"><span class="ref ref-head">HEAD</span> ${t('nextUp')}</p>
+          <h2>${escapeHtml(nextLesson.title)}</h2>
+          <p class="next-up-lead">${escapeHtml(nextLesson.lead)}</p>
+          <p class="next-up-meta">${icon('clock')} ${escapeHtml(nextLesson.duration)}</p>
+          <div class="hero-actions">
+            <button class="btn btn-primary" data-open-lesson="${nextLesson.id}">
+              ${allDone ? t('heroRepeat') : done > 0 ? t('heroContinue') : t('heroStart')}
+            </button>
+            <button class="btn btn-secondary" data-go-view="playground">${icon('terminal')} ${t('heroOpenSim')}</button>
           </div>
         </div>
       </section>
@@ -344,25 +356,36 @@
         </div>
       </div>
 
-      <div class="roadmap-grid">
+      <div class="course-graph">
         ${getCurriculum().map(tier => {
           const tDone = tier.lessons.filter(l => completed.has(l.id)).length;
-          const tPct = Math.round((tDone / tier.lessons.length) * 100);
-          const firstUnfinished = tier.lessons.find(l => !completed.has(l.id)) || tier.lessons[0];
           return `
-            <article class="tier-card" data-open-lesson="${firstUnfinished.id}">
-              <div class="tier-card-top">
-                <span class="tier-tag" style="background:${tier.badgeBg}; color:${tier.color}">${escapeHtml(tier.level)}</span>
-                <span class="tier-card-count">${tDone} / ${tier.lessons.length} ${t('lessonsSuffix')}</span>
+            <section class="course-branch" style="${laneStyle(tier)}">
+              <div class="course-info">
+                <h3>${escapeHtml(tier.title)}</h3>
+                <p>${escapeHtml(tier.description)}</p>
+                <p class="course-count">${tDone} / ${tier.lessons.length} ${t('lessonsSuffix')}</p>
               </div>
-              <h3>${escapeHtml(tier.title)}</h3>
-              <p>${escapeHtml(tier.description)}</p>
-              <div class="tier-card-progress">
-                <div class="progress-track">
-                  <div class="progress-fill" style="width:${tPct}%; background:${tier.color}"></div>
-                </div>
+              <div class="course-lane">
+                <svg class="lane-curve lane-out" viewBox="0 0 30 34" aria-hidden="true"><path d="M2 0C2 20 28 14 28 34"/></svg>
+                <ol>
+                  ${tier.lessons.map(l => {
+                    const isHead = !allDone && l.id === nextLesson.id;
+                    return `
+                      <li class="${completed.has(l.id) ? 'done' : ''} ${isHead ? 'head' : ''}">
+                        <button class="commit" data-open-lesson="${l.id}">
+                          <span class="commit-node">${completed.has(l.id) ? icon('check') : ''}</span>
+                          <span class="commit-title">${escapeHtml(l.title)}</span>
+                          ${isHead ? '<span class="ref ref-head">HEAD</span>' : ''}
+                          <span class="commit-time">${escapeHtml(l.duration)}</span>
+                        </button>
+                      </li>
+                    `;
+                  }).join('')}
+                </ol>
+                <svg class="lane-curve lane-in" viewBox="0 0 30 34" aria-hidden="true"><path d="M28 0C28 20 2 14 2 34"/></svg>
               </div>
-            </article>
+            </section>
           `;
         }).join('')}
       </div>
@@ -374,29 +397,30 @@
         </div>
       </div>
 
-      <div class="tools-grid">
-        <button class="tool-card" data-go-view="playground">
-          <div class="tool-icon" style="background:var(--emerald-soft); color:var(--emerald)">⌘</div>
-          <h4>${t('navPlayground')}</h4>
-          <p>${t('toolSimDesc')}</p>
-        </button>
-        <button class="tool-card" data-go-view="rescue">
-          <div class="tool-icon" style="background:var(--rose-soft); color:var(--rose)">↺</div>
-          <h4>${t('navRescue')}</h4>
-          <p>${t('toolRescueDesc')}</p>
-        </button>
-        <button class="tool-card" data-go-view="cheatsheet">
-          <div class="tool-icon" style="background:var(--sky-soft); color:var(--sky)">☰</div>
-          <h4>${t('navCheatsheet')}</h4>
-          <p>${t('toolCheatDesc')}</p>
-        </button>
-        <button class="tool-card" data-go-view="interview">
-          <div class="tool-icon" style="background:var(--indigo-soft); color:var(--indigo)">★</div>
-          <h4>${t('navInterview')}</h4>
-          <p>${t('toolInterviewDesc')}</p>
-        </button>
+      <div class="tools-list">
+        ${[
+          ['playground', 'terminal', 'navPlayground', 'toolSimDesc'],
+          ['rescue', 'rescue', 'navRescue', 'toolRescueDesc'],
+          ['cheatsheet', 'list', 'navCheatsheet', 'toolCheatDesc'],
+          ['interview', 'chat', 'navInterview', 'toolInterviewDesc']
+        ].map(([view, ic, title, desc]) => `
+          <button class="tool-row" data-go-view="${view}">
+            ${icon(ic)}
+            <span class="tool-row-text">
+              <span class="tool-row-title">${t(title)}</span>
+              <span class="tool-row-desc">${t(desc)}</span>
+            </span>
+            ${icon('arrow-right')}
+          </button>
+        `).join('')}
       </div>
     `;
+  }
+
+  function highlightComments(code) {
+    return escapeHtml(code).split('\n')
+      .map(line => /^\s*# /.test(line) ? `<span class="code-comment">${line}</span>` : line)
+      .join('\n');
   }
 
   function renderCodeBlock(codeObj) {
@@ -410,7 +434,7 @@
           <span>${escapeHtml(codeObj.title || codeObj.lang || 'bash')}</span>
           <button class="copy-btn" data-copy-target="${id}">${t('copyBtn')}</button>
         </div>
-        <pre id="${id}"><code>${escapeHtml(codeObj.content)}</code></pre>
+        <pre id="${id}" tabindex="0"><code>${highlightComments(codeObj.content)}</code></pre>
         ${outHtml}
       </div>
     `;
@@ -423,7 +447,7 @@
     const next = idx < lessons.length - 1 ? lessons[idx + 1] : null;
     const isDone = completed.has(lesson.id);
 
-    const sectionsHtml = lesson.sections.map(sec => {
+    const sectionsHtml = lesson.sections.map((sec, secIdx) => {
       const tableHtml = sec.table ? `
         <div class="table-wrap">
           <table class="data-table">
@@ -437,10 +461,10 @@
         </div>
       ` : '';
 
-      const calloutIcons = { tip: '💡', warn: '⚠️', deep: '🧠', danger: '🛑', scenario: '🎯' };
+      const calloutIcons = ['tip', 'warn', 'deep', 'danger', 'scenario'];
       const calloutHtml = sec.callout ? `
         <div class="callout ${sec.callout.type}">
-          <div class="callout-icon">${calloutIcons[sec.callout.type] || 'ℹ️'}</div>
+          <div class="callout-icon">${icon(calloutIcons.includes(sec.callout.type) ? sec.callout.type : 'tip')}</div>
           <div>
             <div class="callout-title">${escapeHtml(sec.callout.title)}</div>
             <div class="callout-body">${sec.callout.body}</div>
@@ -457,7 +481,7 @@
           <img src="${escapeHtml(sec.image.src)}" alt="${escapeHtml(sec.image.alt || sec.heading)}" data-lightbox-src="${escapeHtml(sec.image.src)}" data-lightbox-caption="${escapeHtml(sec.image.caption || sec.heading)}" loading="lazy" />
           <figcaption>
             <span>${escapeHtml(sec.image.caption || '')}</span>
-            <span class="zoom-hint">${t('zoomHint')}</span>
+            <span class="zoom-hint">${icon('zoom')} ${t('zoomHint')}</span>
           </figcaption>
         </figure>
       ` : '';
@@ -476,7 +500,7 @@
 
       return `
         <section class="lesson-section">
-          <h2>${escapeHtml(sec.heading)}</h2>
+          <h2 id="sec-${secIdx}" tabindex="-1">${escapeHtml(sec.heading)}</h2>
           ${sec.text ? `<p>${sec.text}</p>` : ''}
           ${imageHtml}
           ${diagramHtml}
@@ -491,30 +515,36 @@
 
     const quizHtml = lesson.quiz ? `
       <section class="quiz-card" id="lessonQuiz" data-lesson-id="${lesson.id}">
-        <span class="quiz-badge">${t('quizBadge')}</span>
+        <h2 id="sec-quiz" tabindex="-1">${t('quizBadge')}</h2>
         <p class="quiz-question">${escapeHtml(lesson.quiz.question)}</p>
         <div class="quiz-options">
           ${lesson.quiz.options.map((opt, i) => `
             <button class="quiz-opt" data-quiz-idx="${i}">${escapeHtml(opt)}</button>
           `).join('')}
         </div>
-        <div class="quiz-feedback" id="quizFeedback"></div>
+        <div class="quiz-feedback" id="quizFeedback" role="status"></div>
       </section>
     ` : '';
 
     mainContent.innerHTML = `
-      <article>
+      <article class="lesson" style="${laneStyle(lesson.tier)}">
         <header class="lesson-header">
-          <div class="lesson-meta-row">
-            <span class="lesson-pill" style="background:${lesson.tier.badgeBg}; color:${lesson.tier.color}; border-color:transparent">
-              ${escapeHtml(lesson.tier.level)} · ${escapeHtml(lesson.tier.title)}
-            </span>
-            <span class="lesson-pill">⏱ ${escapeHtml(lesson.duration)}</span>
-            ${isDone ? `<span class="lesson-pill" style="background:var(--emerald-soft); color:var(--emerald); border-color:transparent">${t('doneBadge')}</span>` : ''}
-          </div>
           <h1>${escapeHtml(lesson.title)}</h1>
           <p class="lesson-lead">${escapeHtml(lesson.lead)}</p>
+          <ul class="lesson-meta">
+            <li class="lesson-tier">${escapeHtml(lesson.tier.title)}</li>
+            <li>${icon('clock')} ${escapeHtml(lesson.duration)}</li>
+            ${isDone ? `<li class="lesson-done">${icon('check')} ${t('doneBadge')}</li>` : ''}
+          </ul>
         </header>
+
+        <nav class="lesson-toc" aria-label="${t('onThisPage')}">
+          <p>${t('onThisPage')}</p>
+          <ol>
+            ${lesson.sections.map((sec, i) => `<li><button data-scroll-to="sec-${i}">${escapeHtml(sec.heading)}</button></li>`).join('')}
+            ${lesson.quiz ? `<li><button data-scroll-to="sec-quiz">${t('quizBadge')}</button></li>` : ''}
+          </ol>
+        </nav>
 
         <div class="lesson-body">
           ${sectionsHtml}
@@ -523,11 +553,11 @@
 
         <footer class="lesson-footer-nav">
           <button class="btn ${isDone ? 'btn-secondary' : 'btn-success'}" id="toggleCompleteBtn" data-id="${lesson.id}">
-            ${isDone ? t('markUndone') : t('markDone')}
+            ${icon('check')} ${isDone ? t('markUndone') : t('markDone')}
           </button>
           <div class="nav-pair">
-            ${prev ? `<button class="btn btn-secondary" data-open-lesson="${prev.id}">${t('prevLesson')}</button>` : ''}
-            ${next ? `<button class="btn btn-primary" data-open-lesson="${next.id}">${t('nextLesson')}</button>` : `<button class="btn btn-primary" data-go-view="playground">${t('goToSim')}</button>`}
+            ${prev ? `<button class="btn btn-secondary" data-open-lesson="${prev.id}">${icon('arrow-left')} ${t('prevLesson')}</button>` : ''}
+            ${next ? `<button class="btn btn-primary" data-open-lesson="${next.id}">${t('nextLesson')} ${icon('arrow-right')}</button>` : `<button class="btn btn-primary" data-go-view="playground">${t('goToSim')} ${icon('arrow-right')}</button>`}
           </div>
         </footer>
       </article>
@@ -565,32 +595,28 @@
     mainContent.innerHTML = `
       <div class="section-head">
         <div>
-          <h2>${t('simTitle')}</h2>
+          <h1>${t('simTitle')}</h1>
           <p>${t('simSub')}</p>
         </div>
-        <button class="btn btn-secondary btn-sm" id="simResetBtn">${t('simResetBtn')}</button>
+        <button class="btn btn-secondary btn-sm" id="simResetBtn">${icon('reset')} ${t('simResetBtn')}</button>
       </div>
 
       <div class="playground-layout">
         <div class="terminal-panel">
           <div class="terminal-bar">
-            <div class="terminal-dots">
-              <span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span>
-            </div>
             <span class="terminal-title" id="termTitle"></span>
-            <span style="width:32px"></span>
           </div>
           <div class="terminal-output" id="termOutput"></div>
           <div class="terminal-input-row">
             <span class="term-prompt" id="termPrompt"></span>
-            <input type="text" class="terminal-input" id="termInput" placeholder="git status" autocomplete="off" spellcheck="false" />
+            <input type="text" class="terminal-input" id="termInput" aria-label="Terminal" placeholder="git status" autocomplete="off" spellcheck="false" />
           </div>
         </div>
 
         <div class="graph-panel">
           <div class="graph-bar">
             <span>Live Commit Graph</span>
-            <span id="graphCommitCount" style="font-size:11.5px; color:var(--text-muted); font-family:var(--font-mono)">${sim.commits.length} commit</span>
+            <span id="graphCommitCount" class="graph-count">${sim.commits.length} commit</span>
           </div>
           <div class="graph-canvas" id="graphCanvas"></div>
           <div class="repo-status-strip" id="repoStatusStrip"></div>
@@ -602,7 +628,7 @@
           .map(cmd => `<button class="quick-cmd-chip" data-quick-cmd="${escapeHtml(cmd)}">${escapeHtml(cmd)}</button>`).join('')}
       </div>
 
-      <div class="section-head" style="margin-top:28px">
+      <div class="section-head">
         <div>
           <h2>${t('simMissionsTitle')}</h2>
           <p>${t('simMissionsSub')}</p>
@@ -728,8 +754,8 @@
           return `
             <div class="mission-card ${ok ? 'done' : ''}">
               <div class="mission-head">
+                <span class="mission-node">${ok ? icon('check') : ''}</span>
                 <span>${escapeHtml(m.title)}</span>
-                <span>${ok ? '✅' : '⬜'}</span>
               </div>
               <div class="mission-desc">${escapeHtml(m.desc)}</div>
               <div class="mission-hint">${escapeHtml(m.hint)}</div>
@@ -750,24 +776,24 @@
     mainContent.innerHTML = `
       <div class="section-head">
         <div>
-          <h2>${t('cheatTitle')}</h2>
+          <h1>${t('cheatTitle')}</h1>
           <p>${t('cheatSub')}</p>
         </div>
       </div>
 
       <div class="filter-row">
-        ${cats.map(c => `<button class="filter-chip ${cheatFilter === c ? 'active' : ''}" data-cheat-filter="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')}
+        ${cats.map(c => `<button class="filter-chip ${cheatFilter === c ? 'active' : ''}" data-cheat-filter="${escapeHtml(c)}" aria-pressed="${cheatFilter === c}">${escapeHtml(c)}</button>`).join('')}
       </div>
 
       <div class="cheat-grid">
         ${visible.map(g => `
           <div class="cheat-card">
-            <h3><span>${g.icon}</span> ${escapeHtml(g.category)}</h3>
+            <h2>${escapeHtml(g.category)}</h2>
             ${g.items.map(it => `
               <div class="cheat-item">
                 <div class="cheat-cmd-row">
                   <code class="cheat-cmd">${escapeHtml(it.cmd)}</code>
-                  <button class="copy-btn" style="background:transparent; color:var(--text-muted); border-color:var(--border)" data-copy-text="${escapeHtml(it.cmd)}">${t('copyShort')}</button>
+                  <button class="copy-btn" data-copy-text="${escapeHtml(it.cmd)}">${t('copyShort')}</button>
                 </div>
                 <div class="cheat-desc">${escapeHtml(it.desc)}</div>
               </div>
@@ -783,7 +809,7 @@
     mainContent.innerHTML = `
       <div class="section-head">
         <div>
-          <h2>${t('rescueTitle')}</h2>
+          <h1>${t('rescueTitle')}</h1>
           <p>${t('rescueSub')}</p>
         </div>
       </div>
@@ -793,21 +819,21 @@
           const cid = `rescue-cmd-${i}`;
           return `
             <div class="rescue-card ${i === 0 ? 'open' : ''}">
-              <button class="rescue-trigger" data-toggle-accordion>
+              <button class="rescue-trigger" data-toggle-accordion aria-expanded="${i === 0}">
                 <span>${escapeHtml(item.title)}</span>
                 <span class="rescue-meta">
                   <span class="severity-badge sev-${item.severity}">${escapeHtml(item.severityLabel)}</span>
-                  <span class="rescue-chevron">▾</span>
+                  <span class="rescue-chevron">${icon('chevron')}</span>
                 </span>
               </button>
               <div class="rescue-body">
-                <p style="color:var(--text-secondary); margin:14px 0 10px; font-size:14.5px">${item.solution}</p>
-                <div class="code-block" style="margin:0">
+                <p>${item.solution}</p>
+                <div class="code-block">
                   <div class="code-head">
                     <span>${t('rescueCmdTitle')}</span>
                     <button class="copy-btn" data-copy-target="${cid}">${t('copyBtn')}</button>
                   </div>
-                  <pre id="${cid}"><code>${escapeHtml(item.commands)}</code></pre>
+                  <pre id="${cid}" tabindex="0"><code>${highlightComments(item.commands)}</code></pre>
                 </div>
               </div>
             </div>
@@ -827,13 +853,13 @@
     mainContent.innerHTML = `
       <div class="section-head">
         <div>
-          <h2>${t('interviewTitle')}</h2>
+          <h1>${t('interviewTitle')}</h1>
           <p>${t('interviewSub')}</p>
         </div>
       </div>
 
       <div class="filter-row">
-        ${levels.map(l => `<button class="filter-chip ${interviewFilter === l ? 'active' : ''}" data-int-filter="${l}">${l}</button>`).join('')}
+        ${levels.map(l => `<button class="filter-chip ${interviewFilter === l ? 'active' : ''}" data-int-filter="${l}" aria-pressed="${interviewFilter === l}">${l}</button>`).join('')}
       </div>
 
       <div class="rescue-list">
@@ -841,15 +867,15 @@
           const sevClass = item.level === 'Senior' ? 'sev-high' : item.level === 'Middle' ? 'sev-warn' : 'sev-safe';
           return `
             <div class="rescue-card ${idx === 0 ? 'open' : ''}">
-              <button class="rescue-trigger" data-toggle-accordion>
+              <button class="rescue-trigger" data-toggle-accordion aria-expanded="${idx === 0}">
                 <span>${escapeHtml(item.q)}</span>
                 <span class="rescue-meta">
                   <span class="severity-badge ${sevClass}">${escapeHtml(item.level)}</span>
-                  <span class="rescue-chevron">▾</span>
+                  <span class="rescue-chevron">${icon('chevron')}</span>
                 </span>
               </button>
               <div class="rescue-body">
-                <p style="color:var(--text-secondary); margin:14px 0 0; font-size:15px; line-height:1.7">${escapeHtml(item.a)}</p>
+                <p>${escapeHtml(item.a)}</p>
               </div>
             </div>
           `;
@@ -859,7 +885,10 @@
   }
 
   // --- Search Modal ---
+  let searchReturnFocus = null;
+
   function openSearch() {
+    if (searchModal.hidden) searchReturnFocus = document.activeElement;
     searchModal.hidden = false;
     searchInput.value = '';
     renderSearchResults('');
@@ -868,6 +897,7 @@
 
   function closeSearch() {
     searchModal.hidden = true;
+    if (searchReturnFocus?.isConnected) searchReturnFocus.focus();
   }
 
   function renderSearchResults(query) {
@@ -878,7 +908,7 @@
       if (!q || l.title.toLowerCase().includes(q) || l.lead.toLowerCase().includes(q) || l.tier.title.toLowerCase().includes(q)) {
         hits.push({
           title: l.title,
-          sub: `${l.tier.level} · ${t('searchTypeLesson')}`,
+          sub: `${t('searchTypeLesson')}, ${l.tier.level}`,
           action: () => navigate('lesson', l.id)
         });
       }
@@ -889,7 +919,7 @@
         if (q && (it.cmd.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q))) {
           hits.push({
             title: it.cmd,
-            sub: `${t('searchTypeCheat')} · ${it.desc}`,
+            sub: `${t('searchTypeCheat')}: ${it.desc}`,
             action: () => { cheatFilter = g.category; navigate('cheatsheet'); }
           });
         }
@@ -907,7 +937,7 @@
     });
 
     if (!hits.length) {
-      searchResults.innerHTML = `<div style="padding:20px; text-align:center; color:var(--text-muted); font-size:13.5px">${t('searchEmpty')}</div>`;
+      searchResults.innerHTML = `<div class="search-empty">${t('searchEmpty')}</div>`;
       return;
     }
 
@@ -952,6 +982,16 @@
       if (collapsedTiers.has(tid)) collapsedTiers.delete(tid);
       else collapsedTiers.add(tid);
       renderSidebar();
+      return;
+    }
+
+    const tocBtn = e.target.closest('[data-scroll-to]');
+    if (tocBtn) {
+      const target = document.getElementById(tocBtn.dataset.scrollTo);
+      if (target) {
+        target.scrollIntoView();
+        target.focus({ preventScroll: true });
+      }
       return;
     }
 
@@ -1001,7 +1041,8 @@
 
     const accBtn = e.target.closest('[data-toggle-accordion]');
     if (accBtn) {
-      accBtn.closest('.rescue-card').classList.toggle('open');
+      const isOpen = accBtn.closest('.rescue-card').classList.toggle('open');
+      accBtn.setAttribute('aria-expanded', String(isOpen));
       return;
     }
 
@@ -1042,7 +1083,7 @@
   function closeLightbox() {
     if (!lightboxModal) return;
     lightboxModal.hidden = true;
-    lightboxImg.src = '';
+    lightboxImg.removeAttribute('src');
   }
 
   document.getElementById('lightboxClose')?.addEventListener('click', closeLightbox);
@@ -1064,6 +1105,7 @@
   document.getElementById('mobileMenuBtn').addEventListener('click', () => {
     sidebar.classList.add('open');
     sidebarOverlay.classList.add('show');
+    document.getElementById('sidebarClose').focus();
   });
 
   document.getElementById('sidebarClose').addEventListener('click', closeMobileSidebar);
@@ -1082,6 +1124,7 @@
       openSearch();
     } else if (e.key === 'Escape') {
       if (!searchModal.hidden) closeSearch();
+      if (sidebar.classList.contains('open')) closeMobileSidebar();
       if (lightboxModal && !lightboxModal.hidden) closeLightbox();
     }
   });
